@@ -1,0 +1,36 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>NXT worker test</title></head><body>
+<script>if (new URLSearchParams(location.search).get("hold")) document.write('<img src="/wait?ms=' + parseInt(new URLSearchParams(location.search).get("hold")) + '" style="display:none">');</script>
+<pre id="out"></pre>
+<script src="../third_party/three/three.r124.min.js"></script>
+<script src="../dist/nxt-three.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += s + '\n'; console.log('WTEST ' + s); };
+(async () => {
+  const { WorkerPool, fetchRange } = THREE.NXT.internals;
+  const url = params.get('model') || 'model.nxt';
+  const buf = await fetchRange(url, 0, 1 << 20);
+  const h = THREE.NXT.parseHeader(buf);
+  const m = THREE.NXT.parseIndex(h, buf, h.indexOffset);
+  log('nodes ' + h.nodesCount + ' compressed ' + h.compressed);
+  const pool = new WorkerPool(1, null, 20000);
+  const t0 = performance.now();
+  await pool.post({ type: 'ping' });
+  log('workers ready in ' + (performance.now() - t0).toFixed(0) + ' ms');
+  const n = Math.min(h.nodesCount - 1, parseInt(params.get('n') || '12'));
+  for (let id = 0; id < n; id++) {
+    const start = m.noffset[id], end = m.rangeEnd[id];
+    const data = await fetchRange(url, start, end);
+    const payload = data.slice(0, m.payloadSize[id]);
+    let line = 'node ' + id + ' payload ' + payload.byteLength;
+    const t1 = performance.now();
+    try {
+      if (h.compressed) { const r = await pool.post({ type: 'corto', buffer: payload }, [payload]); line += ' corto ok nv=' + r.geometry.nvert + '/' + m.nvertices[id] + ' nf=' + r.geometry.nface + '/' + m.nfaces[id] + ' uv=' + !!r.geometry.uv + ' n=' + !!r.geometry.normal; }
+      if (m.ntex[id] >= 0) line += ' texture ' + m.texSize[id] + ' B';
+    } catch (e) { line += ' ERROR ' + e.message; }
+    log(line + ' (' + (performance.now() - t1).toFixed(0) + ' ms)');
+  }
+  log('DONE');
+})().catch(e => log('FATAL ' + e.message));
+</script></body></html>

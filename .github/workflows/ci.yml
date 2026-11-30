@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  builder:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      # The builder uses GCC builtins, so Windows builds with clang-cl.
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64 -T ClangCL
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run (Unix)
+        if: runner.os != 'Windows'
+        run: build/builder/cnxt --help
+
+      - name: Run (Windows)
+        if: runner.os == 'Windows'
+        run: build/builder/Release/cnxt.exe --help
+
+  viewer:
+    name: Viewer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # viewer/dist is committed: it must match what viewer/src builds.
+      - name: Build viewer
+        working-directory: viewer
+        run: |
+          npm ci
+          npm run build
+          git diff --exit-code dist

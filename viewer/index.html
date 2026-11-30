@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNXT viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1c2128; font: 13px/1.4 system-ui, sans-serif; color: #e6e6e6; }
+  canvas { display: block; }
+  #ui { position: absolute; top: 0; left: 0; right: 0; display: flex; gap: 8px; align-items: center; padding: 8px; background: rgba(0,0,0,.55); flex-wrap: wrap; }
+  #ui input[type=text] { flex: 1; min-width: 200px; padding: 5px 8px; border: 1px solid #555; border-radius: 4px; background: #111; color: #eee; }
+  #ui button, #ui label.btn { padding: 5px 10px; border: 1px solid #666; border-radius: 4px; background: #2d333b; color: #eee; cursor: pointer; }
+  #ui button:hover, #ui label.btn:hover { background: #444c56; }
+  #ui label { display: flex; align-items: center; gap: 4px; }
+  #panel { position: absolute; left: 8px; bottom: 8px; max-width: 46%; background: rgba(0,0,0,.55); padding: 8px 10px; border-radius: 4px; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px; }
+  #meta { position: absolute; right: 8px; bottom: 8px; max-width: 46%; max-height: 40%; overflow: auto; background: rgba(0,0,0,.55); padding: 8px 10px; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; }
+  #drop { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: 24px; background: rgba(30,90,160,.35); border: 4px dashed #8cf; pointer-events: none; }
+  #msg { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); text-align: center; color: #bbb; max-width: 60%; }
+  a { color: #8cf; }
+#dbg { position: absolute; right: 8px; top: 44px; max-width: 460px; max-height: 70vh; overflow: auto; background: rgba(10,12,16,.85); color: #cdd3dd; font: 11px/1.5 monospace; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; z-index: 5; }
+#dbg .g { color: #6fdb6f; } #dbg .y { color: #e8d452; } #dbg .r { color: #ff6a5e; } #dbg .m { color: #ff7ad9; } #dbg .d { color: #7f8896; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <input id="url" type="text" placeholder="URL of a .nxt file (server must support HTTP Range requests)">
+  <button id="load">Load</button>
+  <label class="btn"><input id="file" type="file" accept=".nxt,.nxs,.nxz" style="display:none">Open local file…</label>
+  <label title="screen-space error target in pixels (Nexus units, 2 ≈ 4 px): lower = finer, more nodes; at the top of the range only the coarsest (root) node is drawn">error <input id="error" type="range" min="-2" max="6" step="0.02" value="0.301"> <span id="errorv">2</span> px</label>
+  <label><input id="wire" type="checkbox"> wireframe</label>
+  <label><input id="lit" type="checkbox"> lighting</label>
+  <label><input id="stats" type="checkbox" checked> stats</label>
+  <label title="visualize the tile mechanism: frustum, node spheres colored by state, load/evict log"><input id="debug" type="checkbox"> debug</label>
+  <label title="lock the camera the tile mechanism sees, then move the real camera away to inspect the frozen cut; uncheck to resume"><input id="lock" type="checkbox" disabled> lock</label>
+</div>
+<div id="dbg" hidden></div>
+<div id="msg">Enter a URL or drop a <b>.nxt</b> file anywhere on the page.<br><small>Serve NXT files with a Range-capable server (e.g. <code>python3 test/serve.py</code>).</small></div>
+<div id="panel" hidden></div>
+<div id="meta" hidden></div>
+<div id="drop">drop the .nxt file to open it</div>
+<script src="third_party/three/three.r124.min.js"></script>
+<script src="third_party/three/OrbitControls.r124.js"></script>
+<script src="dist/nxt-three.min.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if ('outputEncoding' in renderer && THREE.sRGBEncoding !== undefined) renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x1c2128);
+  const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 10000);
+  camera.position.set(0, -10, 10);
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  window.__cam = { camera, controls };
+  const ambient = new THREE.AmbientLight(0xffffff, 0.9);
+  const sun = new THREE.DirectionalLight(0xffffff, 0.7);
+  sun.position.set(1, 2, 3);
+  scene.add(ambient, sun);
+
+  let model = null;
+  let lastFrame = performance.now(), fps = 60;
+  window.__nxtTest = { ready: false, frames: 0, errors: [] };
+
+  function unlitMaterial() { return new THREE.MeshBasicMaterial({ vertexColors: !!(model && model.header && model.header.vertex.color) }); }
+  function litMaterial() { return new THREE.MeshLambertMaterial({ vertexColors: !!(model && model.header && model.header.vertex.color) }); }
+  function applyMaterial() {
+    if (!model || !model.header) return;
+    const m = $('lit').checked ? litMaterial() : unlitMaterial();
+    m.wireframe = $('wire').checked;
+    model.material = m;
+  }
+
+  function fitCamera(sphere) {
+    const r = sphere.radius;
+    camera.near = Math.max(r / 5000, 0.001);
+    camera.far = r * 50;
+    camera.updateProjectionMatrix();
+    camera.position.copy(sphere.center).add(new THREE.Vector3(0, -r * 1.3, r * 1.3));
+    controls.target.copy(sphere.center);
+    controls.update();
+  }
+
+  function load(source, label) {
+    if (model) { scene.remove(model); model.dispose(); model = null; }
+    if (window.__dbgClearPick) window.__dbgClearPick();
+    $('meta').hidden = true; $('panel').hidden = !$('stats').checked; $('msg').hidden = true;
+    $('panel').textContent = 'loading ' + label + ' …';
+    window.__nxtTest = { ready: false, frames: 0, errors: [] };
+    model = new THREE.NXTObject(source, {
+      renderer,
+      targetError: errorValue(),
+      // tuning via URL params (defaults unchanged): ?cache=MB, ?maxerror=px, ?minfps=N (0 disables adaptive error)
+      ...(params.has('cache') ? { cacheSize: parseFloat(params.get('cache')) * (1 << 20) } : {}),
+      ...(params.has('maxerror') ? { maxError: parseFloat(params.get('maxerror')) } : {}),
+      ...(params.has('minfps') ? { minFps: parseFloat(params.get('minfps')) } : {}),
+      debug: $('debug').checked,
+      onLoad: (obj, metadata) => {
+        fitCamera(obj.boundingSphere);
+        applyMaterial();
+        $('meta').hidden = false;
+        $('meta').textContent = 'metadata: ' + (metadata ? JSON.stringify(metadata, null, 2) : '(none)');
+        window.__nxtTest.ready = true;
+        window.__nxtTest.metadata = metadata;
+      },
+      onError: err => { $('panel').hidden = false; $('panel').textContent = 'error: ' + (err && err.message ? err.message : err); window.__nxtTest.errors.push(String(err)); },
+    });
+    scene.add(model);
+    window.__nxt = model;
+  }
+
+  // ------------------------------------------------------------ debug visualization
+  // Colors: green = drawn, gray = resident spare, yellow = loading, magenta = wanted (top candidates
+  // brighter), red = failed, dim = capped/off-frustum. The lock checkbox freezes the camera the
+  // mechanism sees (loading/eviction keeps running against it) so the real camera can fly out and
+  // watch the frozen cut, its frustum, and which spheres the mechanism is fighting to load.
+  const dbgGroup = new THREE.Group();
+  dbgGroup.visible = false;
+  scene.add(dbgGroup);
+  const dbgMat = (color, opacity) => ({ color, opacity });   // resolved per Box3Helper below
+  let lockedCam = null, frustumHelper = null, dbgTimer = 0;
+  function boxDiag(row) {
+    const dx = row.bmax[0] - row.bmin[0], dy = row.bmax[1] - row.bmin[1], dz = row.bmax[2] - row.bmin[2];
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+  function nodeColor(row, rootDiag) {
+    const dim = Math.min(1, (rootDiag * 0.25) / Math.max(1e-6, boxDiag(row)));   // huge ancestor boxes fade out
+    if (row.status === 3) return dbgMat(0xff2f22, 0.9);                       // failed
+    if (row.status === 1) return dbgMat(0xf2df3a, 0.85);                      // loading
+    if (row.candRank >= 0) return dbgMat(0xff2fd0, row.candRank < 5 ? 0.95 : 0.45);   // wanted (top 5 bright)
+    if (!row.vis) return dbgMat(0x5f6c7d, 0.15 * dim);                        // off-frustum resident
+    if (row.sel) return dbgMat(0x39d353, 0.45 * dim);                         // drawn
+    return dbgMat(0x9aa4b2, 0.25 * dim);                                      // resident spare
+  }
+  // ---- click-to-inspect: click the mesh (debug on) to identify the node under the cursor and
+  // the whole LOD column at that spot (ancestors above, finer levels below, and their load state).
+  const pickGroup = new THREE.Group();
+  pickGroup.visible = false;
+  scene.add(pickGroup);
+  let lastPick = null;
+  function nodeDepths(m) {
+    if (m.__depths) return m.__depths;
+    const depth = new Int32Array(m.nodesCount).fill(-1);
+    const q = [];
+    for (let i = 0; i < m.nroots; i++) { depth[i] = 0; q.push(i); }
+    let maxDepth = 0;
+    while (q.length) {
+      const id = q.shift();
+      if (depth[id] > maxDepth) maxDepth = depth[id];
+      for (let p = m.nfirstpatch[id]; p < m.nfirstpatch[id + 1]; p++) {
+        const c = m.patches[p * 3];
+        if (c === m.sink) break;
+        if (depth[c] < 0) { depth[c] = depth[id] + 1; q.push(c); }
+      }
+    }
+    m.__depths = { depth, maxDepth };
+    return m.__depths;
+  }
+  function nodeParents(m) {
+    if (m.__parents) return m.__parents;
+    const parents = Array.from({ length: m.nodesCount }, () => []);
+    for (let id = 0; id < m.nodesCount - 1; id++)
+      for (let p = m.nfirstpatch[id]; p < m.nfirstpatch[id + 1]; p++) {
+        const c = m.patches[p * 3];
+        if (c === m.sink) break;
+        parents[c].push(id);
+      }
+    m.__parents = parents;
+    return parents;
+  }
+  function boxContains(m, id, pt, eps) {
+    const bx = m.nboxes;
+    if (!bx) { const s = m.nspheres, o = id * 5, dx = pt.x - s[o], dy = pt.y - s[o + 1], dz = pt.z - s[o + 2]; return dx * dx + dy * dy + dz * dz <= (s[o + 4] + eps) * (s[o + 4] + eps); }
+    const o = id * 6;
+    return pt.x >= bx[o] - eps && pt.x <= bx[o + 3] + eps &&
+           pt.y >= bx[o + 1] - eps && pt.y <= bx[o + 4] + eps &&
+           pt.z >= bx[o + 2] - eps && pt.z <= bx[o + 5] + eps;
+  }
+  function pickBoxHelper(m, id, color, opacity) {
+    const bx = m.nboxes, o = id * 6;
+    if (!bx) return null;
+    const box = new THREE.Box3(new THREE.Vector3(bx[o], bx[o + 1], bx[o + 2]), new THREE.Vector3(bx[o + 3], bx[o + 4], bx[o + 5]));
+    const h = new THREE.Box3Helper(box, color);
+    h.material.transparent = true; h.material.opacity = opacity; h.material.depthWrite = false;
+    h.frustumCulled = false;
+    return h;
+  }
+  window.__dbgClearPick = function () { lastPick = null; while (pickGroup.children.length) pickGroup.remove(pickGroup.children[0]); };
+  window.__dbgPickAt = function (ndcX, ndcY) {
+    if (!model || !model.mesh) return null;
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+    const hits = rc.intersectObject(model, true).filter(h => h.object.name && h.object.name.startsWith('nxt-node-'));
+    while (pickGroup.children.length) pickGroup.remove(pickGroup.children[0]);
+    if (!hits.length) { lastPick = null; return null; }
+    const hit = hits[0];
+    const picked = parseInt(hit.object.name.slice(9), 10);
+    const m = model.mesh, pt = hit.point;
+    const eps = Math.max(1e-3, m.nspheres[4] * 1e-4);
+    const { depth, maxDepth } = nodeDepths(m);
+    const parents = nodeParents(m);
+    // the LOD column at the picked point: ancestors containing it, the picked node, and every
+    // descendant whose bounding box contains it, down to the leaves
+    const seen = new Set([picked]);
+    const column = [picked];
+    let frontier = [picked];                       // ancestors (unique-ify across multi-parent DAG)
+    while (frontier.length) {
+      const next = [];
+      for (const id of frontier) for (const par of parents[id])
+        if (!seen.has(par)) { seen.add(par); column.push(par); next.push(par); }
+      frontier = next;
+    }
+    frontier = [picked];                           // descendants at this spot
+    while (frontier.length) {
+      const next = [];
+      for (const id of frontier)
+        for (let p = m.nfirstpatch[id]; p < m.nfirstpatch[id + 1]; p++) {
+          const c = m.patches[p * 3];
+          if (c === m.sink) break;
+          if (!seen.has(c) && boxContains(m, c, pt, eps)) { seen.add(c); column.push(c); next.push(c); }
+        }
+      frontier = next;
+    }
+    column.sort((a, b) => depth[a] - depth[b] || a - b);
+    const stName = ['absent', 'loading', 'ready', 'failed'];
+    const rows = column.map(id => ({
+      id, depth: depth[id],
+      status: stName[model.status[id]],
+      drawn: !!(model.nodes.get(id) && model.nodes.get(id).mesh.visible),
+      err: model._traversal ? model._traversal.nodeError(m, id) : 0,
+      faces: m.nfaces[id],
+      leaf: m.patches[m.nfirstpatch[id] * 3] === m.sink,
+    }));
+    lastPick = { picked, point: [pt.x, pt.y, pt.z], maxDepth, rows, time: Date.now() };
+    // highlight: picked node bright orange, the rest of the column thin white
+    for (const r of rows) {
+      const h = pickBoxHelper(m, r.id, r.id === picked ? 0xffa020 : 0xffffff, r.id === picked ? 1.0 : 0.25);
+      if (h) pickGroup.add(h);
+    }
+    pickGroup.visible = $('debug').checked;
+    refreshDebug();
+    return lastPick;
+  };
+  renderer.domElement.addEventListener('pointerdown', e => { renderer.domElement.__downXY = [e.clientX, e.clientY]; });
+  renderer.domElement.addEventListener('pointerup', e => {
+    const d = renderer.domElement.__downXY;
+    if (!d || !$('debug').checked) return;
+    if (Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 4) return;   // drag = orbit, not a pick
+    const r = renderer.domElement.getBoundingClientRect();
+    window.__dbgPickAt(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  });
+
+  function refreshDebug() {
+    while (dbgGroup.children.length) dbgGroup.remove(dbgGroup.children[0]);
+    if (!model || !model.mesh) return;
+    const rows = model.debugRows();
+    const rootRow = rows.find(r => r.id < model.mesh.nroots);
+    const rootDiag = rootRow ? boxDiag(rootRow) : 1;
+    for (const row of rows) {
+      // the node's v2 bounding box (AABB), drawn the way Cesium's inspector draws tile volumes
+      const box = new THREE.Box3(new THREE.Vector3(row.bmin[0], row.bmin[1], row.bmin[2]),
+                                 new THREE.Vector3(row.bmax[0], row.bmax[1], row.bmax[2]));
+      const cm = nodeColor(row, rootDiag);
+      const helper = new THREE.Box3Helper(box, cm.color);
+      helper.material.transparent = true;
+      helper.material.opacity = cm.opacity;
+      helper.material.depthWrite = false;
+      helper.frustumCulled = false;
+      dbgGroup.add(helper);
+    }
+    if (frustumHelper) { scene.remove(frustumHelper); frustumHelper = null; }
+    if (lockedCam) { frustumHelper = new THREE.CameraHelper(lockedCam); scene.add(frustumHelper); }
+    const di = model.debugInfo, esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const stName = ['absent', 'loading', 'ready', 'failed'];
+    let html = `<span class="${lockedCam ? 'y' : 'd'}">mechanism camera: ${lockedCam ? 'LOCKED (uncheck lock to resume)' : 'following view'}</span>\n`;
+    html += `cache ${(model.cacheBytes / (1 << 20)).toFixed(0)} / ${(model.options.cacheSize / (1 << 20)).toFixed(0)} MB · pending ${model.pendingRequests} · effective error ${model.currentError.toFixed(2)} px\n\n`;
+    html += `<span class="m">wanted next (priority order):</span>\n`;
+    const cands = di.candidates.slice(0, 8);
+    if (!cands.length) html += `<span class="d">  none - the cut satisfies the target from this camera</span>\n`;
+    for (const c of cands) html += `  node ${c.id}  err ${c.error.toFixed(1)} px  <span class="d">${stName[model.status[c.id]]}</span>\n`;
+    if (di.lastStop && Date.now() - di.lastStop.time < 5000) {
+      const L = di.lastStop;
+      html += `<span class="r">loading stopped:</span> node ${L.candidate} (err ${L.candErr.toFixed(1)}) needs room but cheapest victim ` +
+              (L.victim < 0 ? `does not exist` : `node ${L.victim} (err ${L.victimErr.toFixed(1)}) is not clearly less needed (0.9 rule)`) + `\n`;
+    }
+    const failed = []; for (let i = 0; i < model.mesh.nodesCount; i++) if (model.status[i] === 3 && i !== model.mesh.sink) failed.push(i);
+    if (failed.length) html += `<span class="r">failed nodes (retry pending): ${failed.join(' ')}</span>\n`;
+    if (lastPick) {
+      const P = lastPick;
+      html += `<span class="y">picked node ${P.picked}</span> at (${P.point.map(v => v.toFixed(1)).join(', ')}) <span class="d">- click mesh to re-pick</span>\n`;
+      html += `<span class="d">LOD column at this spot (root -> leaf, ${P.maxDepth + 1} levels):</span>\n`;
+      for (const r of P.rows) {
+        const cls = r.drawn ? 'g' : (r.status === 'ready' ? 'd' : r.status === 'loading' ? 'y' : r.status === 'failed' ? 'r' : 'd');
+        const mark = r.id === P.picked ? '>' : ' ';
+        html += `${mark} L${r.depth}${r.leaf ? ' (finest)' : ''}  node ${String(r.id).padEnd(4)} <span class="${cls}">${r.drawn ? 'DRAWN' : r.status}</span>  err ${r.err.toFixed(1)} px  ${r.faces} tris\n`;
+      }
+      html += `\n`;
+    }
+    html += `\n<span class="d">recent activity:</span>\n`;
+    for (const e of di.events.slice(-10).reverse())
+      html += `  <span class="${e.op === 'load' ? 'g' : 'y'}">${e.op}</span> node ${e.id}  err ${e.error.toFixed(1)}  <span class="d">${((Date.now() - e.time) / 1000).toFixed(0)}s ago</span>\n`;
+    html += `\n<span class="g">green</span>=drawn <span class="d">gray</span>=cached <span class="y">yellow</span>=loading <span class="m">magenta</span>=wanted <span class="r">red</span>=failed · boxes = node bounding volumes`;
+    $('dbg').innerHTML = html;
+  }
+  $('debug').onchange = () => {
+    const on = $('debug').checked;
+    $('lock').disabled = !on;
+    $('dbg').hidden = !on;
+    dbgGroup.visible = on;
+    pickGroup.visible = on && !!lastPick;
+    if (model) model.options.debug = on;
+    if (on) { refreshDebug(); dbgTimer = setInterval(refreshDebug, 400); }
+    else {
+      clearInterval(dbgTimer);
+      if ($('lock').checked) { $('lock').checked = false; $('lock').onchange(); }
+      if (frustumHelper) { scene.remove(frustumHelper); frustumHelper = null; }
+      while (dbgGroup.children.length) dbgGroup.remove(dbgGroup.children[0]);
+    }
+  };
+  $('lock').onchange = () => {
+    if ($('lock').checked && model) {
+      lockedCam = camera.clone();
+      lockedCam.matrixWorld.copy(camera.matrixWorld);
+      lockedCam.matrixWorldInverse.copy(camera.matrixWorldInverse);
+      lockedCam.projectionMatrix.copy(camera.projectionMatrix);
+      model.setDebugCamera(lockedCam);
+    } else {
+      lockedCam = null;
+      if (model) model.setDebugCamera(null);
+      if (frustumHelper) { scene.remove(frustumHelper); frustumHelper = null; }
+    }
+  };
+  $('load').onclick = () => { const u = $('url').value.trim(); if (u) { history.replaceState(null, '', '?model=' + encodeURIComponent(u)); load(u, u); } };
+  $('url').onkeydown = e => { if (e.key === 'Enter') $('load').onclick(); };
+  $('file').onchange = e => { const f = e.target.files[0]; if (f) load(f, f.name); };
+  $('error').oninput = () => { showError(); if (model) model.setTargetError(errorValue()); };
+  $('wire').onchange = applyMaterial;
+  $('lit').onchange = applyMaterial;
+  $('stats').onchange = () => { $('panel').hidden = !$('stats').checked; };
+  if (params.get('debug') === '1') { $('debug').checked = true; $('debug').onchange(); }
+  document.addEventListener('dragover', e => { e.preventDefault(); $('drop').style.display = 'flex'; });
+  document.addEventListener('dragleave', e => { if (!e.relatedTarget) $('drop').style.display = 'none'; });
+  document.addEventListener('drop', e => { e.preventDefault(); $('drop').style.display = 'none'; const f = e.dataTransfer.files[0]; if (f) load(f, f.name); });
+  window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+
+  function frame() {
+    if (window.__nxtTest.stop) return;
+    if (params.get('loop') === 'timer') setTimeout(frame, 16); else requestAnimationFrame(frame);
+    controls.update();
+    renderer.render(scene, camera);
+    const now = performance.now();
+    fps = fps * 0.9 + 0.1 * (1000 / Math.max(1, now - lastFrame));
+    lastFrame = now;
+    window.__nxtTest.frames++;
+    if (model && model.mesh && $('stats').checked) {
+      let visible = 0, tris = 0;
+      for (const c of model.children) if (c.visible) { visible++; for (const g of c.geometry.groups) tris += g.count / 3; }
+      let loading = 0; for (const s of model.status) if (s === 1) loading++;
+      const tr = model._traversal, sp = model.mesh.nspheres;
+      Object.assign(window.__nxtTest, { visible, triangles: tris, resident: model.residentNodes, pending: model.pendingRequests, status: [0, loading, model.residentNodes, 0],
+        debug: tr && { viewpoint: Array.from(tr.viewpoint), camera: camera.position.toArray(), root: [sp[0], sp[1], sp[2], sp[3], sp[4]], rootErr: model._lastErrors && model._lastErrors[0], res: tr.currentResolution, requests: model._requestCount || 0 } });
+      const il = model.initialLoad();
+      window.__nxtTest.initialLoad = { totalMB: +(il.totalBytes / 1048576).toFixed(2), loadedMB: +(il.loadedBytes / 1048576).toFixed(2), ready: il.ready };
+      $('panel').textContent =
+        `three r${THREE.REVISION} · ${fps.toFixed(0)} fps\n` +
+        `initial load: ${il.ready ? (il.totalBytes / 1048576).toFixed(1) + ' MB (' + model.mesh.nroots + ' root nodes)' : (il.loadedBytes / 1048576).toFixed(1) + ' / ' + (il.totalBytes / 1048576).toFixed(1) + ' MB — holding first render'}\n` +
+        `nodes: ${model.header.nodesCount - 1} total, ${model.residentNodes} resident, ${visible} drawn, ${model.pendingRequests} loading\n` +
+        `triangles drawn: ${tris.toLocaleString()} / ${model.header.nface.toLocaleString()}\n` +
+        `error target ${model.options.targetError} · current ${model.currentError.toFixed(2)} · cache ${(model.cacheBytes / 1048576).toFixed(0)} MB\n` +
+        `textures: ${model.header.texturesCount > 1 ? 'JPEG' : 'none'} · geometry: ${model.header.compressed ? 'corto' : 'raw'}`;
+    }
+  }
+  frame();
+
+  // the slider is logarithmic: 10^value, from 0.01 to 1e6 (the top of the range leaves only the root node)
+  const errorValue = () => Math.pow(10, parseFloat($('error').value));
+  const showError = () => { const e = errorValue(); $('errorv').textContent = e < 1 ? e.toFixed(2) : e < 1000 ? e.toFixed(1) : e.toExponential(0).replace('e+', 'e'); };
+  if (params.get('error')) { $('error').value = Math.log10(Math.max(0.01, parseFloat(params.get('error')))); }
+  if (params.get('wireframe')) $('wire').checked = true;
+  showError();
+  const initial = params.get('model');
+  if (initial && params.get('blob')) {
+    // test hook: exercise the local-file path by loading the whole file into a Blob first
+    fetch(initial).then(r => r.blob()).then(b => load(new File([b], initial.split('/').pop()), 'blob:' + initial));
+  } else if (initial) { $('url').value = initial; load(initial, initial); }
+})();
+</script>
+</body>
+</html>

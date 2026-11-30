@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NXT viewer test</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #202830; font-family: sans-serif; }
+  #stats { position: absolute; left: 8px; top: 8px; color: #eee; font-size: 12px; background: rgba(0,0,0,.5); padding: 6px 8px; white-space: pre; }
+  #err { position: absolute; left: 8px; bottom: 8px; color: #f88; font-size: 12px; white-space: pre; }
+</style>
+</head>
+<body>
+<script>if (new URLSearchParams(location.search).get("hold")) document.write('<img src="/wait?ms=' + parseInt(new URLSearchParams(location.search).get("hold")) + '" style="display:none">');</script>
+<div id="stats">loading…</div>
+<div id="err"></div>
+<script>
+// usage: index.html?model=../../out.nxt&error=2
+const params = new URLSearchParams(location.search);
+window.__nxtTest = { ready: false, frames: 0, errors: [] };
+window.addEventListener('error', e => { window.__nxtTest.errors.push(String(e.message)); document.getElementById('err').textContent += e.message + '\n'; });
+function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('failed to load ' + src)); document.head.appendChild(s); }); }
+(async function () {
+  await loadScript('../third_party/three/three.r124.min.js');
+  await loadScript('../third_party/three/OrbitControls.r124.js');
+  await loadScript('../dist/nxt-three.js');
+  main();
+})().catch(e => { document.getElementById('err').textContent = String(e); window.__nxtTest.errors.push(String(e)); });
+
+function main() {
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if ('outputColorSpace' in renderer && THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
+  else if ('outputEncoding' in renderer && THREE.sRGBEncoding !== undefined) renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x202830);
+  const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100000);
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8); dir.position.set(1, 2, 3); scene.add(dir);
+
+  const model = params.get('model') || 'model.nxt';
+  const nxt = new THREE.NXTObject(model, {
+    renderer, targetError: parseFloat(params.get('error') || '2'),
+    maxPending: parseInt(params.get('pending') || '4'), cacheSize: parseInt(params.get('cache') || '536870912'),
+    onLoad: (obj, meta) => {
+      window.__nxtTest.metadata = meta;
+      const s = obj.boundingSphere;
+      camera.position.copy(s.center).add(new THREE.Vector3(0, -s.radius * 1.2, s.radius * 1.4));
+      camera.near = s.radius / 1000; camera.far = s.radius * 20; camera.updateProjectionMatrix();
+      controls.target.copy(s.center); controls.update();
+      window.__nxtTest.ready = true;
+    },
+    onError: e => { window.__nxtTest.errors.push(String(e)); document.getElementById('err').textContent += e + '\n'; },
+  });
+  scene.add(nxt);
+  window.__nxt = nxt;
+  const stats = document.getElementById('stats');
+  const useTimer = params.get('loop') === 'timer';
+  function frame() {
+    if (window.__nxtTest.stop) return;
+    if (useTimer) setTimeout(frame, 16); else requestAnimationFrame(frame);
+    controls.update();
+    renderer.render(scene, camera);
+    window.__nxtTest.frames++;
+    let visible = 0, tris = 0;
+    for (const c of nxt.children) if (c.visible) { visible++; for (const g of c.geometry.groups) tris += g.count / 3; }
+    if (nxt.status) { const h = [0, 0, 0, 0]; for (const v of nxt.status) h[v]++; window.__nxtTest.status = h; }
+    const t = nxt._traversal; const le = nxt._lastErrors; let emin = 1e30, emax = 0; if (le) for (const e of le) if (e > 0) { emin = Math.min(emin, e); emax = Math.max(emax, e); }
+    window.__nxtTest.debug = { res: t && t.currentResolution, cur: nxt.currentError, emin, emax, vw: nxt._viewportWidth() };
+    window.__nxtTest.visible = visible; window.__nxtTest.triangles = tris; window.__nxtTest.resident = nxt.residentNodes; window.__nxtTest.pending = nxt.pendingRequests;
+    stats.textContent = `three ${THREE.REVISION} | nodes resident ${nxt.residentNodes} visible ${visible} pending ${nxt.pendingRequests}\ntriangles ${tris} | error ${nxt.currentError.toFixed(2)} | cache ${(nxt.cacheBytes / 1048576).toFixed(1)} MB\nmetadata ${JSON.stringify(nxt.metadata)}`;
+  }
+  frame();
+  window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+}
+</script>
+</body>
+</html>
+<script>
+// headless test hook: periodically log a machine-readable status line
+setInterval(() => { const t = window.__nxtTest; console.log('NXTTEST ' + JSON.stringify({ ready: t.ready, frames: t.frames, visible: t.visible, resident: t.resident, pending: t.pending, triangles: t.triangles, errors: t.errors, status: t.status, debug: t.debug, metadata: t.metadata })); }, 1000);
+</script>

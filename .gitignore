@@ -1,0 +1,34 @@
+# Build outputs
+build/
+build-*/
+out/
+
+# In-source CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Viewer dependencies (viewer/dist is committed)
+node_modules/
+
+# Models
+*.nxt
+*.nxs
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / OS
+.vs/
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
