@@ -1,6 +1,6 @@
 # CNXT
 
-Converts textured meshes into streamable multiresolution NXT files, and displays them in the browser
+Converts textured meshes into streamable multiresolution NXT files and displays them in the browser
 with a [three.js](https://threejs.org) viewer.
 
 <img width="1903" height="779" alt="image" src="https://github.com/user-attachments/assets/6dbf4e00-c840-4eaa-bdcb-7aa1ef9cfb1e" />
@@ -32,9 +32,7 @@ cnxt /path/to/model.obj
 
 ### Viewer
 
-`viewer/dist/nxt-three.min.js` is a single script (105 KB, 42 KB gzipped), tested with three.js r124
-(the version WebODM ships). It reads the global `THREE` and adds `THREE.NXTObject`, `THREE.NXTLoader`
-and `THREE.loadNXT`. Serve `.nxt` files from a server that supports HTTP Range requests.
+You must serve `.nxt` files from a server that supports HTTP Range requests.
 
 ```html
 <script src="three.min.js"></script>
@@ -46,7 +44,9 @@ and `THREE.loadNXT`. Serve `.nxt` files from a server that supports HTTP Range r
 ```
 
 `viewer/index.html` is an example viewer: open a URL or drop a `.nxt` file, with a debug view of the tile
-streaming. To try it, run `python3 viewer/test/serve.py 8000 viewer` and open `http://localhost:8000`.
+streaming. 
+
+To try it, run `python3 viewer/test/serve.py 8000 viewer` and open `http://localhost:8000`.
 
 ## Build
 
@@ -57,7 +57,7 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-x86-64 builds target AVX2 CPUs (Haswell and newer). Pass `-DCNXT_AVX2=OFF` for older CPUs.
+x86-64 builds target AVX2 CPUs. Pass `-DCNXT_AVX2=OFF` for older CPUs.
 
 To rebuild the viewer after editing `viewer/src` (requires [Node.js](https://nodejs.org) 18+):
 
