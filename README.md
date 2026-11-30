@@ -3,6 +3,8 @@
 Converts textured meshes into streamable multiresolution NXT files, and displays them in the browser
 with a [three.js](https://threejs.org) viewer.
 
+<img width="1903" height="779" alt="image" src="https://github.com/user-attachments/assets/6dbf4e00-c840-4eaa-bdcb-7aa1ef9cfb1e" />
+
 Accepts `.obj` (+ `.mtl`) and `.glb`. Output is a single `.nxt` written next to the input:
 `model.obj` becomes `model.nxt`.
 
