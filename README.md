@@ -68,6 +68,15 @@ npm ci
 npm run build
 ```
 
+## Design Goals
+
+The program is designed with two primary goals in mind:
+
+ * Fast generation of .NXT files
+ * Seamless display of meshes that have relatively small triangle counts but very large textures
+
+For this reason, coarser levels are not geometrically simplified. Simplifying the geometries would provide small savings in the rendering budget and node size, but cause "jumps" in rendering and make the build time much longer. For this reason, we don't do it.
+
 ## Credits
 
 CNXT is based on [Nexus](https://github.com/cnr-isti-vclab/nexus) by the Visual Computing Lab,
