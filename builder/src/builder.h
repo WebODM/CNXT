@@ -25,6 +25,7 @@ struct BuildOptions {
     bool normals = true;
     bool fill_background = true;
     int verbose = 0;
+    bool progress = false;
     std::string dump_dir;   // debug: write node atlases / stats here
 };
 

@@ -45,6 +45,20 @@ void logf(int level, const char* fmt, ...) {
     fflush(stderr);
 }
 
+bool g_progress = false;
+std::mutex g_progressMutex;
+int g_progressLast = -1;
+
+void progress(double p) {
+    if (!g_progress) return;
+    int v = std::min(100, std::max(0, (int)p));
+    std::lock_guard<std::mutex> lk(g_progressMutex);
+    if (v <= g_progressLast) return;
+    g_progressLast = v;
+    printf("%d%%\n", v);
+    fflush(stdout);
+}
+
 struct BuildError : std::runtime_error {
     explicit BuildError(const std::string& m) : std::runtime_error(m) {}
 };
@@ -352,6 +366,7 @@ struct Builder {
                 budget.release(need);
             }
             uint32_t d = ++done;
+            progress(40.0 * d / count);
             if (nowSeconds() - lastReport > 2.0) { lastReport = nowSeconds(); logf(0, "  textures decoded: %u/%zu", d, count); }
         });
     }
@@ -522,17 +537,23 @@ struct Builder {
         for (size_t l = 0; l < levels.size(); l++)
             for (uint32_t ci = 0; ci < levels[l].cells.size(); ci++) tasks.push_back({(int)l, ci});
         std::atomic<size_t> nextTask{0};
+        std::atomic<size_t> planned{0};
+        bool reportPlan = false;
         auto planNext = [&]() -> bool {
             const size_t k = nextTask++;
             if (k >= tasks.size()) return false;
             const int l = tasks[k].first;
             const uint32_t ci = tasks[k].second, id = levels[l].base + ci;
             planCell(l, tris, levels[l].cells[ci], l > 0 ? tags[l - 1].data() : nullptr, id, recs[id]);
+            const size_t p = ++planned;
+            if (reportPlan) progress(45.0 + 15.0 * p / tasks.size());
             return true;
         };
         size_t early = 0;
         while (!texDone && planNext()) early++;
         joinTextures();
+        progress(45);
+        reportPlan = true;
         t = nowSeconds();
         if (textured) {
             for (size_t l = 1; l < levels.size(); l++) tx.buildLevel((int)l);
@@ -669,6 +690,7 @@ struct Builder {
                     jobs.push_back(j);
                     placed++;
                 }
+                progress(60.0 + 39.0 * placed / N);
             }
             perf::Scope _s(perf::FileWrite);
             for (Job& j : jobs) {
@@ -691,10 +713,13 @@ struct Builder {
     int run() {
         std::string err;
         logf(0, "cnxt: %u threads", pool.size());
+        progress(0);
         loadInput();
+        if (!textured) progress(40);
         std::vector<Tri> level0 = buildLevel0();
         buildLevels(std::move(level0));
         write();
+        progress(100);
         logf(0, "peak memory %s, total time %s", formatBytes(processPeakRSS()).c_str(), formatSeconds(nowSeconds() - g_t0).c_str());
         if (g_verbose >= 1) {
             for (int ph = 0; ph < perf::COUNT; ph++) {
@@ -710,12 +735,14 @@ struct Builder {
 
 int runBuild(const BuildOptions& o) {
     g_t0 = nowSeconds();
-    g_verbose = o.verbose;
+    g_verbose = o.progress ? -1 : o.verbose;
+    g_progress = o.progress;
     try {
         Builder b(o);
         return b.run();
     } catch (const std::exception& e) {
-        logf(0, "error: %s", e.what());
+        if (g_progress) { fprintf(stderr, "error: %s\n", e.what()); fflush(stderr); }
+        else logf(0, "error: %s", e.what());
         return 1;
     }
 }

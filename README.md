@@ -28,6 +28,7 @@ cnxt /path/to/model.obj
 | `-n`, `--no-normals`         | Do not store per-vertex normals.                                            |
 | `-j`, `--threads <N>`        | Worker threads. **Default: all cores.**                                     |
 | `-v`, `--verbose`            | More output.                                                                |
+| `--progress`                 | Print only progress percentages (0%-100%), one per line.                    |
 | `-h`, `--help`               | All options.                                                                |
 
 ### Viewer

@@ -37,6 +37,7 @@ static void usage() {
         "  -m, --memory MB           memory budget for decoding non-JPEG textures (default 8000)\n"
         "      --dump-atlases DIR    debug: write every node atlas (JPEG) into DIR\n"
         "  -v, --verbose             more output\n"
+        "      --progress            print only progress percentages (0%%-100%%), one per line, to stdout\n"
         "  -h, --help                this help\n");
 }
 
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
         else if (a == "-m" || a == "--memory") o.memory_mb = (uint64_t)numeric("-m");
         else if (a == "--dump-atlases") o.dump_dir = need("--dump-atlases");
         else if (a == "-v" || a == "--verbose") o.verbose++;
+        else if (a == "--progress") o.progress = true;
         else if (!a.empty() && a[0] == '-' && a.size() > 1) { fprintf(stderr, "error: unknown option '%s'\n", a.c_str()); usage(); return 2; }
         else positional.push_back(a);
     }
