@@ -419,7 +419,9 @@ class Traversal {
     // Every level holds the same, identically quantized triangles (only the texture changes), so the
     // wanted cut is computed ignoring residency and every resident wanted node is drawn, finer levels in
     // front (see _applyCut): a node never waits for its ancestors. need[id] marks the nodes worth having:
-    // roots and the terminal nodes of the wanted cut (no wanted child). Candidates are the absent ones,
+    // roots and the wanted nodes the view ends up showing somewhere: those with a patch whose child is
+    // not wanted (a node's children each cover part of it, so one wanted child does not cover the rest).
+    // Candidates are the absent ones,
     // closest to the viewpoint first, so the detail the view ends up with streams in directly instead of
     // every coarser level first.
     traverse(mesh, status, currentError) {
@@ -451,15 +453,23 @@ class Traversal {
         }
         for (let id = 0; id < n; id++) {
             if (!wanted[id]) continue;
-            let terminal = true;
+            // A wanted node is shown where one of its patches has no wanted child (or is a leaf patch).
+            // dist is how close the nearest shown part is: a patch's triangles are its child's triangles
+            // (every level holds the same ones), so they lie in the child's box (the node's own box for a
+            // leaf patch). A coarse node's own box spans most of the model and would rank it first even
+            // when what it shows is far away. Infinity = not shown anywhere (not needed, except roots).
+            let dist = Infinity;
             for (let p = mesh.nfirstpatch[id]; p < mesh.nfirstpatch[id + 1]; p++) {
                 const child = mesh.patches[p * 3];
-                if (child === mesh.sink) break;
-                if (wanted[child]) { terminal = false; break; }
+                if (child === mesh.sink) { dist = Math.min(dist, this.boxDistance(mesh, id)); break; }
+                if (!wanted[child]) dist = Math.min(dist, this.boxDistance(mesh, child));
             }
-            if (!terminal && id >= mesh.nroots) continue;
+            if (dist === Infinity) {
+                if (id >= mesh.nroots) continue;
+                dist = this.boxDistance(mesh, id);
+            }
             need[id] = 1;
-            if (status[id] === 0) candidates.push({ id, error: errors[id], dist: Math.max(0, this.boxDistance(mesh, id)) });
+            if (status[id] === 0) candidates.push({ id, error: errors[id], dist: Math.max(0, dist) });
         }
         candidates.sort((a, b) => (a.dist - b.dist) || (b.error - a.error));
         return { selected, visited, errors, need, candidates };
@@ -515,6 +525,7 @@ const DEFAULTS = {
     workerUrl: null,
     colorSpace: 'srgb',    // 'srgb' | 'linear'
     indexBytes: 65536,     // speculative size of the first request (header + metadata + index)
+    anisotropy: 0,         // texture anisotropic filtering; 0 = the renderer's maximum (keeps oblique surfaces sharp)
     fadeTime: 1000,        // ms: refining nodes fade in over their parent, coarsening nodes fade out over it
     onLoad: null, onError: null, onUpdate: null,
 };
@@ -723,7 +734,12 @@ class NXTObject extends THREE.LOD {
         mesh.matrixAutoUpdate = false;
         const self = this;
         mesh.raycast = function (raycaster, intersects) { if (this.visible) THREE.Mesh.prototype.raycast.call(this, raycaster, intersects); };
-        mesh.onBeforeRender = function (renderer) { if (!self._renderer) self._renderer = renderer; };
+        // Anisotropy is read when the texture is uploaded, at its first draw: set it just before.
+        let anisoSet = !texture;
+        mesh.onBeforeRender = function (renderer) {
+            if (!self._renderer) self._renderer = renderer;
+            if (!anisoSet) { texture.anisotropy = self.options.anisotropy || renderer.capabilities.getMaxAnisotropy(); anisoSet = true; }
+        };
         const bytes = geometry.attributes.position.count * this.header.vsize + (geometry.index ? geometry.index.count * 2 : 0) + (texture ? this._textureBytes(texture) : 0);
         this.nodes.set(id, { mesh, geometry, material: mat, texture, bytes, error: 0, alpha: 0 });
         this.cacheBytes += bytes;

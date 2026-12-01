@@ -17,6 +17,7 @@ const DEFAULTS = {
     workerUrl: null,
     colorSpace: 'srgb',    // 'srgb' | 'linear'
     indexBytes: 65536,     // speculative size of the first request (header + metadata + index)
+    anisotropy: 0,         // texture anisotropic filtering; 0 = the renderer's maximum (keeps oblique surfaces sharp)
     fadeTime: 1000,        // ms: refining nodes fade in over their parent, coarsening nodes fade out over it
     onLoad: null, onError: null, onUpdate: null,
 };
@@ -225,7 +226,12 @@ class NXTObject extends THREE.LOD {
         mesh.matrixAutoUpdate = false;
         const self = this;
         mesh.raycast = function (raycaster, intersects) { if (this.visible) THREE.Mesh.prototype.raycast.call(this, raycaster, intersects); };
-        mesh.onBeforeRender = function (renderer) { if (!self._renderer) self._renderer = renderer; };
+        // Anisotropy is read when the texture is uploaded, at its first draw: set it just before.
+        let anisoSet = !texture;
+        mesh.onBeforeRender = function (renderer) {
+            if (!self._renderer) self._renderer = renderer;
+            if (!anisoSet) { texture.anisotropy = self.options.anisotropy || renderer.capabilities.getMaxAnisotropy(); anisoSet = true; }
+        };
         const bytes = geometry.attributes.position.count * this.header.vsize + (geometry.index ? geometry.index.count * 2 : 0) + (texture ? this._textureBytes(texture) : 0);
         this.nodes.set(id, { mesh, geometry, material: mat, texture, bytes, error: 0, alpha: 0 });
         this.cacheBytes += bytes;
