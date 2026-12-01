@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------- decode workers (embedded source)
-// The worker decodes corto geometry. Its source is this template plus the embedded corto wasm (see
+// The worker decodes corto geometry and, for strip uploads, JPEG textures to raw RGBA pixels. Its source is this template plus the embedded corto wasm (see
 // build.mjs), loaded through a Blob URL.
 
 const WORKER_MAIN = String.raw`
@@ -62,6 +62,16 @@ onmessage = function (e) {
             if (g.normal) transfer.push(g.normal.buffer);
             if (g.color) transfer.push(g.color.buffer);
             reply({ geometry: g }, transfer);
+        }).catch(fail);
+    } else if (msg.type === 'jpeg') {
+        // decoded here, off the main thread, so the main thread only copies pixels to the GPU
+        createImageBitmap(new Blob([msg.buffer], { type: 'image/jpeg' }), { imageOrientation: 'none', premultiplyAlpha: 'none', colorSpaceConversion: 'none' }).then(function (bmp) {
+            const w = bmp.width, h = bmp.height;
+            const ctx = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(bmp, 0, 0);
+            bmp.close();
+            const data = ctx.getImageData(0, 0, w, h).data;
+            reply({ width: w, height: h, pixels: data.buffer }, [data.buffer]);
         }).catch(fail);
     } else if (msg.type === 'ping') {
         corto.ready.then(function () { reply({}); }).catch(fail);

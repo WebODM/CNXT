@@ -18,6 +18,9 @@ const DEFAULTS = {
     colorSpace: 'srgb',    // 'srgb' | 'linear'
     indexBytes: 65536,     // speculative size of the first request (header + metadata + index)
     anisotropy: 0,         // texture anisotropic filtering; 0 = the renderer's maximum (keeps oblique surfaces sharp)
+    stripUploads: false,   // decode textures in the workers and copy them to the GPU a few rows per frame (WebGL2;
+                           // avoids main-thread stalls on standalone VR headsets); can be toggled at runtime
+    uploadBudget: 2 * (1 << 20),   // texture bytes copied to the GPU per frame when stripUploads is on
     fadeTime: 1000,        // ms: refining nodes fade in over their parent, coarsening nodes fade out over it
     onLoad: null, onError: null, onUpdate: null,
 };
@@ -45,6 +48,7 @@ class NXTObject extends THREE.LOD {
         this._inflightBytes = 0;
         this._downloading = 0;
         this._rate = 0;                   // measured bandwidth, bytes/ms (0 = unknown)
+        this._uploads = [];               // textures being copied to the GPU a few rows per frame
         this._viewKey = new Float64Array(32);
         this._viewChangedAt = 0;
         this._lastFrameTime = 0;
@@ -200,7 +204,79 @@ class NXTObject extends THREE.LOD {
     }
 
     _decodeTexture(id, texBuf) {
-        return makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), this.options.colorSpace === 'srgb');
+        const srgb = this.options.colorSpace === 'srgb';
+        const whole = () => makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), srgb);
+        const r = this._renderer;
+        if (!(this.options.stripUploads && r && r.capabilities && r.capabilities.isWebGL2 && typeof OffscreenCanvas !== 'undefined')) return whole();
+        return this._workerPool().post({ type: 'jpeg', buffer: texBuf })
+            .then(res => this._uploadTexture(id, new Uint8Array(res.pixels), res.width, res.height), () => whole());
+    }
+
+    // Copying a decoded texture to the GPU in one texImage2D stalls the main thread for as long as the
+    // copy takes (~100 ms for 4096x4096 on a desktop GPU, longer on standalone VR headsets). With
+    // stripUploads the texture is allocated empty and filled uploadBudget bytes per frame (see _uploadStep;
+    // textures still queued when stripUploads is turned off are finished in one go); the node only
+    // becomes ready, and fades in, once its texture is complete. The GL texture is handed to three.js
+    // through its texture properties: with texture.version 0, three.js binds it and never re-uploads.
+    _uploadTexture(id, pixels, width, height) {
+        return new Promise((resolve, reject) => {
+            const tex = new THREE.Texture();
+            tex.image = { width, height };
+            tex.flipY = false;
+            tex.generateMipmaps = true;
+            tex.minFilter = THREE.LinearMipmapLinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            applyColorSpace(tex, this.options.colorSpace === 'srgb');
+            this._uploads.push({ id, tex, pixels, width, height, row: 0, gl: null, resolve, reject });
+        });
+    }
+
+    _uploadStep() {
+        const r = this._renderer;
+        if (!r || !this._uploads.length) return;
+        const gl = r.getContext();
+        let budget = this.options.stripUploads && this.options.uploadBudget > 0 ? this.options.uploadBudget : Infinity;
+        while (this._uploads.length && budget > 0) {
+            const u = this._uploads[0];
+            if (this.status[u.id] !== 1 || this._disposed) { this._uploads.shift(); this._dropUpload(u); continue; }
+            if (!u.gl) {
+                u.gl = gl.createTexture();
+                r.state.bindTexture(gl.TEXTURE_2D, u.gl);
+                gl.texStorage2D(gl.TEXTURE_2D, Math.floor(Math.log2(Math.max(u.width, u.height))) + 1, gl.RGBA8, u.width, u.height);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                const aniso = r.extensions.get('EXT_texture_filter_anisotropic');
+                if (aniso) {
+                    u.tex.anisotropy = this.options.anisotropy || r.capabilities.getMaxAnisotropy();
+                    gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, u.tex.anisotropy);
+                }
+            } else r.state.bindTexture(gl.TEXTURE_2D, u.gl);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+            const rows = Math.min(u.height - u.row, Math.max(1, Math.floor(budget / (u.width * 4))));
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, u.row, u.width, rows, gl.RGBA, gl.UNSIGNED_BYTE, u.pixels.subarray(u.row * u.width * 4, (u.row + rows) * u.width * 4));
+            u.row += rows;
+            budget -= rows * u.width * 4;
+            if (u.row < u.height) continue;
+            gl.generateMipmap(gl.TEXTURE_2D);
+            this._uploads.shift();
+            u.pixels = null;
+            const props = r.properties.get(u.tex);
+            props.__webglInit = true;
+            props.__webglTexture = u.gl;
+            const glTex = u.gl;
+            u.tex.addEventListener('dispose', () => { gl.deleteTexture(glTex); r.properties.remove(u.tex); });
+            u.resolve(u.tex);
+        }
+    }
+
+    _dropUpload(u) {
+        if (u.gl) this._renderer.getContext().deleteTexture(u.gl);
+        u.pixels = null;
+        u.reject(new Error('aborted'));
     }
 
     _baseMaterial() {
@@ -303,7 +379,7 @@ class NXTObject extends THREE.LOD {
         // Loading keeps running below; failed roots (status 3) do not hold the render hostage.
         if (this.initialLoad().ready) this._applyCut(res.selected);
         else for (const [, n] of this.nodes) n.mesh.visible = false;
-        if (newFrame) this._schedule(res);
+        if (newFrame) { this._uploadStep(); this._schedule(res); }
     }
 
     // On-the-wire bytes (payload + texture blob) of the root nodes — everything that must download
@@ -523,6 +599,8 @@ class NXTObject extends THREE.LOD {
         if (this._headAbort) this._headAbort.abort();
         for (const [id, req] of this._inflight) { req.dead = true; if (req.ctrl) req.ctrl.abort(); this.status[id] = 3; }
         this._inflight.clear();
+        for (const u of this._uploads) this._dropUpload(u);
+        this._uploads = [];
         for (const id of Array.from(this.nodes.keys())) this._evict(id);
         if (this._material && !this.options.material) this._material.dispose();
         if (this._pool) {
