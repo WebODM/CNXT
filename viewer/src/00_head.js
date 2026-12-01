@@ -1,5 +1,5 @@
 /*!
- * nxt-three.js — streaming multiresolution NXT/NXS meshes for three.js (r124+)
+ * nxt-three.js — streaming multiresolution NXT meshes for three.js (r124+)
  * Adds THREE.NXTObject, THREE.NXTLoader and THREE.loadNXT. Single self-contained file: the corto
  * geometry decoder (MIT, CNR-ISTI) is embedded and runs in web workers; JPEG node textures are decoded
  * by the browser. No renderer internals are touched: NXTObject is a THREE.LOD whose update(camera)
@@ -16,7 +16,7 @@
 if (!THREE) throw new Error('nxt-three.js: THREE is not available');
 
 const PADDING = 256;
-const MAGIC_NXT = 0x4E787420, MAGIC_NXS = 0x4E787320;
+const MAGIC_NXT = 0x4E787420;
 const FLAG_MECO = 0x2, FLAG_CORTO = 0x4, FLAG_DEEPZOOM = 0x8;
 const NO_TEX = 0xffffffff;
 const ATTR_SIZE = [0, 1, 1, 2, 2, 4, 4, 4, 8];

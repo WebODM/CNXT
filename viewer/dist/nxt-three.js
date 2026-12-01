@@ -1,5 +1,5 @@
 /*!
- * nxt-three.js — streaming multiresolution NXT/NXS meshes for three.js (r124+)
+ * nxt-three.js — streaming multiresolution NXT meshes for three.js (r124+)
  * Adds THREE.NXTObject, THREE.NXTLoader and THREE.loadNXT. Single self-contained file: the corto
  * geometry decoder (MIT, CNR-ISTI) is embedded and runs in web workers; JPEG node textures are decoded
  * by the browser. No renderer internals are touched: NXTObject is a THREE.LOD whose update(camera)
@@ -16,7 +16,7 @@
 if (!THREE) throw new Error('nxt-three.js: THREE is not available');
 
 const PADDING = 256;
-const MAGIC_NXT = 0x4E787420, MAGIC_NXS = 0x4E787320;
+const MAGIC_NXT = 0x4E787420;
 const FLAG_MECO = 0x2, FLAG_CORTO = 0x4, FLAG_DEEPZOOM = 0x8;
 const NO_TEX = 0xffffffff;
 const ATTR_SIZE = [0, 1, 1, 2, 2, 4, 4, 4, 8];
@@ -27,14 +27,13 @@ function parseAttribute(view, off) {
     return number ? { type, number, size: ATTR_SIZE[type] * number } : null;
 }
 
-// Parses header (+ metadata for NXT). Returns null if the buffer is too short for the header.
+// Parses header + metadata. Returns null if the buffer is too short for them.
 function parseHeader(buffer) {
     if (buffer.byteLength < 88) return null;
     const view = new DataView(buffer);
     const magic = view.getUint32(0, true);
-    if (magic !== MAGIC_NXT && magic !== MAGIC_NXS) throw new Error('not an NXT/NXS file (bad magic 0x' + magic.toString(16) + ')');
+    if (magic !== MAGIC_NXT) throw new Error('not an NXT file (bad magic 0x' + magic.toString(16) + ')');
     const h = {
-        legacy: magic === MAGIC_NXS,
         version: view.getUint32(4, true),
         nvert: Number(view.getBigUint64(8, true)),
         nface: Number(view.getBigUint64(16, true)),
@@ -45,8 +44,8 @@ function parseHeader(buffer) {
         texturesCount: view.getUint32(68, true),
         sphere: [view.getFloat32(72, true), view.getFloat32(76, true), view.getFloat32(80, true), view.getFloat32(84, true)],
         metadata: null,
-        indexOffset: 88,
     };
+    if (h.version < 2) throw new Error('unsupported NXT version ' + h.version + ' (rebuild the file with a current cnxt)');
     const vnames = ['position', 'normal', 'color', 'uv'];
     for (let i = 0; i < 4; i++) h.vertex[vnames[i]] = parseAttribute(view, 24 + i * 2);
     h.face.index = parseAttribute(view, 40);
@@ -56,20 +55,17 @@ function parseHeader(buffer) {
     h.compressed = !!(h.flags & (FLAG_MECO | FLAG_CORTO));
     if (h.flags & FLAG_MECO) throw new Error('MECO-compressed files are not supported');
     if (h.flags & FLAG_DEEPZOOM) throw new Error('deepzoom layouts are not supported');
-    if (!h.legacy && (h.flags & ~(FLAG_MECO | FLAG_CORTO | FLAG_DEEPZOOM))) throw new Error('unsupported format flags 0x' + h.flags.toString(16));
-    if (!h.legacy) {
-        if (buffer.byteLength < 92) return null;
-        const mlen = view.getUint32(88, true);
-        const padded = (mlen + 3) & ~3;
-        if (buffer.byteLength < 92 + padded) return null;
-        if (mlen > 0) {
-            const text = new TextDecoder('utf-8').decode(new Uint8Array(buffer, 92, mlen));
-            try { h.metadata = JSON.parse(text); } catch (e) { throw new Error('invalid metadata JSON in header: ' + e.message); }
-        }
-        h.indexOffset = 92 + padded;
+    if (h.flags & ~(FLAG_MECO | FLAG_CORTO | FLAG_DEEPZOOM)) throw new Error('unsupported format flags 0x' + h.flags.toString(16));
+    if (buffer.byteLength < 92) return null;
+    const mlen = view.getUint32(88, true);
+    const padded = (mlen + 3) & ~3;
+    if (buffer.byteLength < 92 + padded) return null;
+    if (mlen > 0) {
+        const text = new TextDecoder('utf-8').decode(new Uint8Array(buffer, 92, mlen));
+        try { h.metadata = JSON.parse(text); } catch (e) { throw new Error('invalid metadata JSON in header: ' + e.message); }
     }
-    h.hasBoxes = !h.legacy && h.version >= 2;
-    h.indexSize = h.nodesCount * 44 + h.patchesCount * 12 + h.texturesCount * 68 + (h.hasBoxes ? h.nodesCount * 24 : 0);
+    h.indexOffset = 92 + padded;
+    h.indexSize = h.nodesCount * 44 + h.patchesCount * 12 + h.texturesCount * 68 + h.nodesCount * 24;
     h.indexEnd = h.indexOffset + h.indexSize;
     return h;
 }
@@ -100,19 +96,23 @@ function parseIndex(h, buffer, off) {
     m.nfirstpatch[n] = h.patchesCount;
     for (let i = 0; i < h.patchesCount * 3; i++, p += 4) m.patches[i] = view.getUint32(p, true);
     for (let i = 0; i < h.texturesCount; i++, p += 68) m.textures[i] = view.getUint32(p, true) * PADDING;
-    // v2: per-node model-space AABBs (min xyz, max xyz), the Cesium-style bounding volumes
-    m.nboxes = null;
-    if (h.hasBoxes) {
-        m.nboxes = new Float32Array(n * 6);
-        for (let i = 0; i < n * 6; i++, p += 4) m.nboxes[i] = view.getFloat32(p, true);
-    }
+    // per-node model-space AABBs (min xyz, max xyz), the Cesium-style bounding volumes
+    m.nboxes = new Float32Array(n * 6);
+    for (let i = 0; i < n * 6; i++, p += 4) m.nboxes[i] = view.getFloat32(p, true);
     // roots: nodes never referenced as a child
     m.nroots = n;
     for (let j = 0; j < n && j < m.nroots; j++)
         for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++)
             if (m.patches[i * 3] < m.nroots) m.nroots = m.patches[i * 3];
     if (m.nroots < 1 || m.nroots >= n) m.nroots = Math.max(1, Math.min(n - 1, m.nroots));
-    // per-node byte ranges: [payload | texture] contiguous when interleaved (NXT); legacy has textures elsewhere
+    // depth: longest path from a root (ids are topologically ordered: children follow their parents)
+    m.ndepth = new Uint8Array(n);
+    for (let j = 0; j < n; j++)
+        for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++) {
+            const c = m.patches[i * 3];
+            if (c !== n - 1 && c > j && m.ndepth[c] < m.ndepth[j] + 1) m.ndepth[c] = m.ndepth[j] + 1;
+        }
+    // per-node byte ranges: [payload | texture], contiguous when the texture follows the payload
     m.ntex = new Int32Array(n).fill(-1);
     m.payloadSize = new Float64Array(n);
     m.texSize = new Float64Array(n);
@@ -138,14 +138,16 @@ function parseIndex(h, buffer, off) {
 }
 // ---------------------------------------------------------------- HTTP range requests
 
-function fetchRange(url, start, end, signal) {
+function fetchRange(url, start, end, signal, timing) {
     // end exclusive; returns ArrayBuffer of exactly [start, end). `url` may also be a Blob/File (local files).
+    // timing (optional) receives `first`: the time the response headers arrived (HTTP only).
     if (typeof Blob !== 'undefined' && url instanceof Blob) {
         const slice = url.slice(start, Math.min(end, url.size));
         return slice.arrayBuffer ? slice.arrayBuffer() : new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsArrayBuffer(slice); });
     }
     const headers = { Range: 'bytes=' + start + '-' + (end - 1) };
     return fetch(url, { headers, signal, cache: 'default' }).then(r => {
+        if (timing) timing.first = performance.now();
         if (r.status === 206) return r.arrayBuffer().then(b => b.byteLength > end - start ? b.slice(0, end - start) : b);
         if (r.status === 200) {
             // server ignored the Range header: only acceptable if the whole file was small
@@ -368,21 +370,11 @@ class Traversal {
         this.currentResolution = (2 * side / dist) / Math.max(1, viewportWidth);
         if (!isFinite(this.currentResolution) || this.currentResolution <= 0) this.currentResolution = 1e-6;
     }
-    distance(x, y, z, r) {
-        const p = this.planes;
-        let min = 1e20;
-        for (let i = 0; i < 24; i += 4) { const d = p[i] * x + p[i + 1] * y + p[i + 2] * z + p[i + 3] + r; if (d < min) min = d; }
-        return min;
-    }
     // Signed frustum clearance of node id's AABB: for each plane, evaluate the box corner farthest
     // along the plane normal (the "positive vertex" test); negative means the box is fully outside
-    // that plane, i.e. the node is not visible. Falls back to the sphere when the file has no boxes.
+    // that plane, i.e. the node is not visible.
     boxClearance(mesh, id) {
         const bx = mesh.nboxes;
-        if (!bx) {
-            const s = mesh.nspheres, o = id * 5;
-            return this.distance(s[o], s[o + 1], s[o + 2], s[o + 4]);
-        }
         const o = id * 6, p = this.planes;
         let min = 1e20;
         for (let i = 0; i < 24; i += 4) {
@@ -397,11 +389,6 @@ class Traversal {
     boxDistance(mesh, id) {
         const bx = mesh.nboxes;
         const b = this.viewpoint;
-        if (!bx) {
-            const s = mesh.nspheres, o = id * 5;
-            const d0 = b[0] - s[o], d1 = b[1] - s[o + 1], d2 = b[2] - s[o + 2];
-            return Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2) - s[o + 3];
-        }
         const o = id * 6;
         const dx = Math.max(bx[o] - b[0], 0, b[0] - bx[o + 3]);
         const dy = Math.max(bx[o + 1] - b[1], 0, b[1] - bx[o + 4]);
@@ -409,7 +396,7 @@ class Traversal {
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
     nodeError(mesh, n) {
-        // distance to the node's bounding volume (AABB when present, sphere for legacy files)
+        // distance to the node's bounding box
         let dist = this.boxDistance(mesh, n);
         if (dist < 0.1) dist = 0.1;
         let error = mesh.nerrors[n] / (this.currentResolution * dist);   // in pixels (half projected size)
@@ -429,13 +416,16 @@ class Traversal {
         return error;
     }
     // Computes the cut. status[id]: 0 = absent, 1 = loading, 2 = ready, 3 = failed.
-    // Returns { selected, visited, errors, candidates } where candidates are absent nodes worth requesting
-    // (highest error first). Children of nodes that are still loading are not candidates: they could not
-    // be drawn before their parent arrives, so requesting them early only wastes bandwidth/cache.
+    // Every level holds the same, identically quantized triangles (only the texture changes), so the
+    // wanted cut is computed ignoring residency and every resident wanted node is drawn, finer levels in
+    // front (see _applyCut): a node never waits for its ancestors. need[id] marks the nodes worth having:
+    // roots and the terminal nodes of the wanted cut (no wanted child). Candidates are the absent ones,
+    // closest to the viewpoint first, so the detail the view ends up with streams in directly instead of
+    // every coarser level first.
     traverse(mesh, status, currentError) {
         this.lastTargetError = currentError;
         const n = mesh.nodesCount;
-        const visited = new Uint8Array(n), blocked = new Uint8Array(n), selected = new Uint8Array(n), waiting = new Uint8Array(n);
+        const visited = new Uint8Array(n), blocked = new Uint8Array(n), selected = new Uint8Array(n), wanted = new Uint8Array(n), need = new Uint8Array(n);
         const errors = new Float32Array(n);
         const queue = new PriorityQueue(n);
         const candidates = [];
@@ -445,29 +435,34 @@ class Traversal {
         while (queue.size && nblocked < this.maxBlocked) {
             const error = queue.error[0];
             const id = queue.pop();
-            if (status[id] === 0 && !waiting[id]) candidates.push({ id, error });
-            let block = blocked[id] === 1;
-            let notReady = false;
-            if (!block) {
-                if (id >= mesh.nroots && error < currentError) block = true;
-                else if (drawSize > this.drawBudget) block = true;
-                else if (status[id] !== 2) { block = true; notReady = true; }
-                else {
-                    if (this.nodeVisible(mesh, id)) drawSize += mesh.nvertices[id] * 0.8;
-                }
-            }
+            const block = blocked[id] === 1 || (id >= mesh.nroots && error < currentError) || drawSize > this.drawBudget;
             if (block) nblocked++;
-            else selected[id] = 1;
+            else {
+                wanted[id] = 1;
+                if (this.nodeVisible(mesh, id)) drawSize += mesh.nvertices[id] * 0.8;
+                if (status[id] === 2) selected[id] = 1;
+            }
             for (let p = mesh.nfirstpatch[id]; p < mesh.nfirstpatch[id + 1]; p++) {
                 const child = mesh.patches[p * 3];
                 if (child === mesh.sink) break;
                 if (block) blocked[child] = 1;
-                if (notReady || waiting[id]) waiting[child] = 1;
                 if (!visited[child]) insert(child);
             }
         }
-        candidates.sort((a, b) => b.error - a.error);
-        return { selected, visited, errors, candidates };
+        for (let id = 0; id < n; id++) {
+            if (!wanted[id]) continue;
+            let terminal = true;
+            for (let p = mesh.nfirstpatch[id]; p < mesh.nfirstpatch[id + 1]; p++) {
+                const child = mesh.patches[p * 3];
+                if (child === mesh.sink) break;
+                if (wanted[child]) { terminal = false; break; }
+            }
+            if (!terminal && id >= mesh.nroots) continue;
+            need[id] = 1;
+            if (status[id] === 0) candidates.push({ id, error: errors[id], dist: Math.max(0, this.boxDistance(mesh, id)) });
+        }
+        candidates.sort((a, b) => (a.dist - b.dist) || (b.error - a.error));
+        return { selected, visited, errors, need, candidates };
     }
 }
 // ---------------------------------------------------------------- textures
@@ -477,27 +472,26 @@ function applyColorSpace(texture, srgb) {
     else if ('encoding' in texture && THREE.sRGBEncoding !== undefined) texture.encoding = srgb ? THREE.sRGBEncoding : THREE.LinearEncoding;
 }
 
-// JPEG (or any browser-decodable blob) -> texture. `flip` for legacy Nexus files (v=0 at the bottom).
-function makeImageTexture(blob, flip, srgb) {
-    const finish = (image, flipY) => {
+// JPEG (or any browser-decodable blob) -> texture.
+function makeImageTexture(blob, srgb) {
+    const finish = (image) => {
         const tex = new THREE.Texture(image);
         tex.minFilter = THREE.LinearMipmapLinearFilter;
         tex.magFilter = THREE.LinearFilter;
         tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
         tex.generateMipmaps = true;
-        tex.flipY = flipY;
+        tex.flipY = false;
         applyColorSpace(tex, srgb);
         tex.needsUpdate = true;
         return tex;
     };
     if (typeof createImageBitmap !== 'undefined') {
-        const opts = flip ? { imageOrientation: 'flipY' } : { imageOrientation: 'none' };
-        return createImageBitmap(blob, opts).then(bmp => finish(bmp, false)).catch(() => createImageBitmap(blob).then(bmp => finish(bmp, flip)));
+        return createImageBitmap(blob, { imageOrientation: 'none' }).then(finish).catch(() => createImageBitmap(blob).then(finish));
     }
     return new Promise((resolve, reject) => {
         const url = URL.createObjectURL(blob);
         const img = new Image();
-        img.onload = () => { URL.revokeObjectURL(url); resolve(finish(img, flip)); };
+        img.onload = () => { URL.revokeObjectURL(url); resolve(finish(img)); };
         img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image decode failed')); };
         img.src = url;
     });
@@ -513,6 +507,8 @@ const DEFAULTS = {
     cacheSize: 1024 * (1 << 20),   // GPU bytes of resident nodes (JPEG textures decode to RGBA8: ~85 MB per 4096² node)
     drawBudget: 5 * (1 << 20),
     maxPending: 4,
+    inflightTime: 0.5,     // s: bytes downloading at once are capped to this much of the measured bandwidth
+    abortDelay: 200,       // ms the view must stay still before downloads it no longer needs are aborted
     maxRetries: 3,
     maxBlocked: 30,
     workers: 2,
@@ -542,7 +538,12 @@ class NXTObject extends THREE.LOD {
         this.cacheBytes = 0;
         this.currentError = this.options.targetError;
         this._pending = 0;
-        this._aborts = new Map();
+        this._inflight = new Map();       // id -> { ctrl, bytes, t0, conc, downloading, dead }
+        this._inflightBytes = 0;
+        this._downloading = 0;
+        this._rate = 0;                   // measured bandwidth, bytes/ms (0 = unknown)
+        this._viewKey = new Float64Array(32);
+        this._viewChangedAt = 0;
         this._lastFrameTime = 0;
         this._frameId = -1;
         this._fps = 60;
@@ -605,11 +606,14 @@ class NXTObject extends THREE.LOD {
         this._pending++;
         this._requestCount = (this._requestCount || 0) + 1;
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        this._aborts.set(id, ctrl);
         const start = m.noffset[id], end = m.rangeEnd[id];
         const contiguous = m.ntex[id] >= 0 && m.rangeEnd[id] > m.noffset[id + 1] - 1 && m.textures[m.ntex[id]] >= start && m.textures[m.ntex[id]] < end;
         const psize = m.payloadSize[id];
-        const p = fetchRange(this.url, start, end, ctrl && ctrl.signal).then(buf => {
+        const req = { ctrl, bytes: m.payloadSize[id] + m.texSize[id], first: 0, downloading: true, dead: false };
+        this._inflight.set(id, req);
+        this._inflightBytes += req.bytes;
+        this._downloading++;
+        const p = fetchRange(this.url, start, end, ctrl && ctrl.signal, req).then(buf => {
             const payload = buf.slice(0, psize);
             let texBuf = null;
             if (m.ntex[id] >= 0) {
@@ -618,13 +622,17 @@ class NXTObject extends THREE.LOD {
             }
             return [payload, texBuf];
         }).then(([payload, texBuf]) => {
+            if (req.dead) throw new Error('aborted');
+            this._downloaded(req);
             if (this.status[id] !== 1) throw new Error('aborted');
             return Promise.all([this._decodeGeometry(id, payload), texBuf ? this._decodeTexture(id, texBuf) : null]);
         }).then(([geometry, texture]) => {
-            if (this.status[id] !== 1) { geometry.dispose(); if (texture) texture.dispose(); throw new Error('aborted'); }
+            if (req.dead || this.status[id] !== 1) { geometry.dispose(); if (texture) texture.dispose(); throw new Error('aborted'); }
             this._createNode(id, geometry, texture);
             this.status[id] = 2;
         }).catch(err => {
+            if (req.dead) return;
+            if (req.downloading) this._downloaded(req, true);
             if (this.status[id] === 1) {
                 this.status[id] = 3;
                 if (!this._retries) this._retries = new Map();
@@ -635,11 +643,26 @@ class NXTObject extends THREE.LOD {
                 if (!this._disposed && tries < this.options.maxRetries) setTimeout(() => { if (this.status[id] === 3) this.status[id] = 0; }, 5000 * tries);
             }
         }).then(() => {
+            if (req.dead) return;
             this._pending--;
-            this._aborts.delete(id);
+            this._inflight.delete(id);
             if (this.options.onUpdate) this.options.onUpdate(this);
         });
         return p;
+    }
+
+    // A download finished: release its bytes and fold its rate into the bandwidth estimate. The body
+    // transfer is timed from the first response byte (latency excluded), and the link is shared by every
+    // download in flight, so the body rate times the downloads in flight approximates the link rate.
+    _downloaded(req, failed) {
+        req.downloading = false;
+        this._inflightBytes -= req.bytes;
+        const conc = this._downloading;
+        this._downloading--;
+        const dt = performance.now() - req.first;
+        if (failed || !req.first || dt <= 0 || req.bytes < 65536) return;
+        const sample = req.bytes * conc / dt;
+        this._rate = this._rate ? this._rate * 0.7 + sample * 0.3 : sample;
     }
 
     _decodeGeometry(id, payload) {
@@ -674,7 +697,7 @@ class NXTObject extends THREE.LOD {
     }
 
     _decodeTexture(id, texBuf) {
-        return makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), this.header.legacy, this.options.colorSpace === 'srgb');
+        return makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), this.options.colorSpace === 'srgb');
     }
 
     _baseMaterial() {
@@ -688,7 +711,10 @@ class NXTObject extends THREE.LOD {
     }
 
     _createNode(id, geometry, texture) {
-        const mat = this._baseMaterial().clone();
+        const base = this._baseMaterial();
+        const mat = base.clone();
+        mat.onBeforeCompile = base.onBeforeCompile;
+        mat.customProgramCacheKey = base.customProgramCacheKey;
         if (texture) { mat.map = texture; mat.needsUpdate = true; }
         const mesh = new THREE.Mesh(geometry, [mat]);
         mesh.name = 'nxt-node-' + id;
@@ -761,6 +787,7 @@ class NXTObject extends THREE.LOD {
         _tmpMat.multiplyMatrices(cam.matrixWorldInverse, this.matrixWorld);
         t.updateView(cam.projectionMatrix, _tmpMat, this._viewportWidth());
         const res = t.traverse(this.mesh, this.status, this.currentError);
+        this._trackView(_tmpMat, cam.projectionMatrix);
         this._lastErrors = res.errors;
         if (this.options.debug) { this.debugInfo.cut = res; this.debugInfo.candidates = res.candidates.slice(0, 32); this.debugInfo.stamp = Date.now(); }
         // Hold the first render until EVERY root is resident: partial root tiles popping in one by
@@ -796,13 +823,17 @@ class NXTObject extends THREE.LOD {
     // order drains far/fine detail first and never uproots what the candidate refines.
     _schedule(res) {
         const o = this.options, m = this.mesh, t = this._traversal;
+        this._abortUnneeded(res);
         if (this._pending >= o.maxPending || res.candidates.length === 0) return;
+        const budget = this._rate > 0 ? this._rate * o.inflightTime * 1000 : Infinity;
         const nodeErr = (id) => res.visited[id] ? res.errors[id] : t.nodeError(m, id);
         let victims = null;   // resident nodes, lowest error first (built lazily)
         let evictedSelected = false;
+        const rootsOnly = !this.initialLoad().ready;
         for (const c of res.candidates) {
             if (this._pending >= o.maxPending) break;
-            if (this.status[c.id] !== 0) continue;
+            if (this.status[c.id] !== 0 || (rootsOnly && c.id >= m.nroots)) continue;
+            if (!rootsOnly && this._downloading > 0 && this._inflightBytes + m.payloadSize[c.id] + m.texSize[c.id] > budget) break;
             while (this.cacheBytes + m.nsize[c.id] > o.cacheSize) {
                 if (!victims) {
                     victims = [];
@@ -823,6 +854,33 @@ class NXTObject extends THREE.LOD {
             this._request(c.id);
         }
         this._afterEvict(res, evictedSelected);
+    }
+
+    _trackView(modelView, projection) {
+        const k = this._viewKey, a = modelView.elements, b = projection.elements;
+        let changed = false;
+        for (let i = 0; i < 16; i++) {
+            if (k[i] !== a[i]) { changed = true; k[i] = a[i]; }
+            if (k[16 + i] !== b[i]) { changed = true; k[16 + i] = b[i]; }
+        }
+        if (changed) this._viewChangedAt = performance.now();
+    }
+
+    // Once the view has been still for abortDelay ms, downloads of nodes it no longer needs (requested
+    // while the camera was moving) are aborted so their bandwidth goes to the nodes it does need. Nodes
+    // already downloaded (decoding) are kept.
+    _abortUnneeded(res) {
+        if (performance.now() - this._viewChangedAt < this.options.abortDelay) return;
+        for (const [id, req] of this._inflight) {
+            if (!req.downloading || !req.ctrl || res.need[id]) continue;
+            req.dead = true;
+            req.ctrl.abort();
+            this._downloaded(req, true);
+            this._inflight.delete(id);
+            this._pending--;
+            this.status[id] = 0;
+            if (this.options.debug) this._dbgEvent('abort', id, res.errors[id]);
+        }
     }
 
     // A node evicted from the cut leaves a hole until the next traversal; re-apply the cut so its parent
@@ -853,11 +911,14 @@ class NXTObject extends THREE.LOD {
         for (const [id, n] of this.nodes) {
             if (n.alpha <= 0) { n.mesh.visible = false; continue; }
             const mat = n.material, fade = n.alpha < 1;
+            // NXT levels hold identical triangles: each level is pulled one step closer than the one
+            // above it, so where several resident levels overlap the finest one shows.
+            const d = m.ndepth[id] + (fade ? 1 : 0);
             mat.transparent = fade;
             mat.opacity = n.alpha;
-            mat.polygonOffset = fade;
-            mat.polygonOffsetFactor = fade ? -1 : 0;
-            mat.polygonOffsetUnits = fade ? -4 : 0;
+            mat.polygonOffset = d > 0;
+            mat.polygonOffsetFactor = -d;
+            mat.polygonOffsetUnits = -4 * d;
             const g = n.geometry;
             g.clearGroups();
             let offset = 0, end = 0, drawn = 0;
@@ -895,6 +956,8 @@ class NXTObject extends THREE.LOD {
         for (const [, n] of this.nodes) {
             const old = n.material;
             n.material = mat.clone();
+            n.material.onBeforeCompile = mat.onBeforeCompile;
+            n.material.customProgramCacheKey = mat.customProgramCacheKey;
             if (n.texture) { n.material.map = n.texture; n.material.needsUpdate = true; }
             n.mesh.material = [n.material];
             old.dispose();
@@ -928,9 +991,8 @@ class NXTObject extends THREE.LOD {
             const bo = id * 6, bx = m.nboxes;
             rows.push({
                 id, x: s[o], y: s[o + 1], z: s[o + 2], r: s[o + 4],
-                // the v2 bounding volume (AABB); derived from the tight sphere for legacy files
-                bmin: bx ? [bx[bo], bx[bo + 1], bx[bo + 2]] : [s[o] - s[o + 4], s[o + 1] - s[o + 4], s[o + 2] - s[o + 4]],
-                bmax: bx ? [bx[bo + 3], bx[bo + 4], bx[bo + 5]] : [s[o] + s[o + 4], s[o + 1] + s[o + 4], s[o + 2] + s[o + 4]],
+                bmin: [bx[bo], bx[bo + 1], bx[bo + 2]],
+                bmax: [bx[bo + 3], bx[bo + 4], bx[bo + 5]],
                 status: this.status[id],
                 err: t.nodeError(m, id),
                 vis: t.nodeVisible(m, id),
@@ -951,8 +1013,8 @@ class NXTObject extends THREE.LOD {
     dispose() {
         this._disposed = true;
         if (this._headAbort) this._headAbort.abort();
-        for (const [id, ctrl] of this._aborts) { if (ctrl) ctrl.abort(); this.status[id] = 3; }
-        this._aborts.clear();
+        for (const [id, req] of this._inflight) { req.dead = true; if (req.ctrl) req.ctrl.abort(); this.status[id] = 3; }
+        this._inflight.clear();
         for (const id of Array.from(this.nodes.keys())) this._evict(id);
         if (this._material && !this.options.material) this._material.dispose();
         if (this._pool) {

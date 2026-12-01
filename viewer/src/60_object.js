@@ -9,6 +9,8 @@ const DEFAULTS = {
     cacheSize: 1024 * (1 << 20),   // GPU bytes of resident nodes (JPEG textures decode to RGBA8: ~85 MB per 4096² node)
     drawBudget: 5 * (1 << 20),
     maxPending: 4,
+    inflightTime: 0.5,     // s: bytes downloading at once are capped to this much of the measured bandwidth
+    abortDelay: 200,       // ms the view must stay still before downloads it no longer needs are aborted
     maxRetries: 3,
     maxBlocked: 30,
     workers: 2,
@@ -38,7 +40,12 @@ class NXTObject extends THREE.LOD {
         this.cacheBytes = 0;
         this.currentError = this.options.targetError;
         this._pending = 0;
-        this._aborts = new Map();
+        this._inflight = new Map();       // id -> { ctrl, bytes, t0, conc, downloading, dead }
+        this._inflightBytes = 0;
+        this._downloading = 0;
+        this._rate = 0;                   // measured bandwidth, bytes/ms (0 = unknown)
+        this._viewKey = new Float64Array(32);
+        this._viewChangedAt = 0;
         this._lastFrameTime = 0;
         this._frameId = -1;
         this._fps = 60;
@@ -101,11 +108,14 @@ class NXTObject extends THREE.LOD {
         this._pending++;
         this._requestCount = (this._requestCount || 0) + 1;
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        this._aborts.set(id, ctrl);
         const start = m.noffset[id], end = m.rangeEnd[id];
         const contiguous = m.ntex[id] >= 0 && m.rangeEnd[id] > m.noffset[id + 1] - 1 && m.textures[m.ntex[id]] >= start && m.textures[m.ntex[id]] < end;
         const psize = m.payloadSize[id];
-        const p = fetchRange(this.url, start, end, ctrl && ctrl.signal).then(buf => {
+        const req = { ctrl, bytes: m.payloadSize[id] + m.texSize[id], first: 0, downloading: true, dead: false };
+        this._inflight.set(id, req);
+        this._inflightBytes += req.bytes;
+        this._downloading++;
+        const p = fetchRange(this.url, start, end, ctrl && ctrl.signal, req).then(buf => {
             const payload = buf.slice(0, psize);
             let texBuf = null;
             if (m.ntex[id] >= 0) {
@@ -114,13 +124,17 @@ class NXTObject extends THREE.LOD {
             }
             return [payload, texBuf];
         }).then(([payload, texBuf]) => {
+            if (req.dead) throw new Error('aborted');
+            this._downloaded(req);
             if (this.status[id] !== 1) throw new Error('aborted');
             return Promise.all([this._decodeGeometry(id, payload), texBuf ? this._decodeTexture(id, texBuf) : null]);
         }).then(([geometry, texture]) => {
-            if (this.status[id] !== 1) { geometry.dispose(); if (texture) texture.dispose(); throw new Error('aborted'); }
+            if (req.dead || this.status[id] !== 1) { geometry.dispose(); if (texture) texture.dispose(); throw new Error('aborted'); }
             this._createNode(id, geometry, texture);
             this.status[id] = 2;
         }).catch(err => {
+            if (req.dead) return;
+            if (req.downloading) this._downloaded(req, true);
             if (this.status[id] === 1) {
                 this.status[id] = 3;
                 if (!this._retries) this._retries = new Map();
@@ -131,11 +145,26 @@ class NXTObject extends THREE.LOD {
                 if (!this._disposed && tries < this.options.maxRetries) setTimeout(() => { if (this.status[id] === 3) this.status[id] = 0; }, 5000 * tries);
             }
         }).then(() => {
+            if (req.dead) return;
             this._pending--;
-            this._aborts.delete(id);
+            this._inflight.delete(id);
             if (this.options.onUpdate) this.options.onUpdate(this);
         });
         return p;
+    }
+
+    // A download finished: release its bytes and fold its rate into the bandwidth estimate. The body
+    // transfer is timed from the first response byte (latency excluded), and the link is shared by every
+    // download in flight, so the body rate times the downloads in flight approximates the link rate.
+    _downloaded(req, failed) {
+        req.downloading = false;
+        this._inflightBytes -= req.bytes;
+        const conc = this._downloading;
+        this._downloading--;
+        const dt = performance.now() - req.first;
+        if (failed || !req.first || dt <= 0 || req.bytes < 65536) return;
+        const sample = req.bytes * conc / dt;
+        this._rate = this._rate ? this._rate * 0.7 + sample * 0.3 : sample;
     }
 
     _decodeGeometry(id, payload) {
@@ -170,7 +199,7 @@ class NXTObject extends THREE.LOD {
     }
 
     _decodeTexture(id, texBuf) {
-        return makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), this.header.legacy, this.options.colorSpace === 'srgb');
+        return makeImageTexture(new Blob([texBuf], { type: 'image/jpeg' }), this.options.colorSpace === 'srgb');
     }
 
     _baseMaterial() {
@@ -184,7 +213,10 @@ class NXTObject extends THREE.LOD {
     }
 
     _createNode(id, geometry, texture) {
-        const mat = this._baseMaterial().clone();
+        const base = this._baseMaterial();
+        const mat = base.clone();
+        mat.onBeforeCompile = base.onBeforeCompile;
+        mat.customProgramCacheKey = base.customProgramCacheKey;
         if (texture) { mat.map = texture; mat.needsUpdate = true; }
         const mesh = new THREE.Mesh(geometry, [mat]);
         mesh.name = 'nxt-node-' + id;
@@ -257,6 +289,7 @@ class NXTObject extends THREE.LOD {
         _tmpMat.multiplyMatrices(cam.matrixWorldInverse, this.matrixWorld);
         t.updateView(cam.projectionMatrix, _tmpMat, this._viewportWidth());
         const res = t.traverse(this.mesh, this.status, this.currentError);
+        this._trackView(_tmpMat, cam.projectionMatrix);
         this._lastErrors = res.errors;
         if (this.options.debug) { this.debugInfo.cut = res; this.debugInfo.candidates = res.candidates.slice(0, 32); this.debugInfo.stamp = Date.now(); }
         // Hold the first render until EVERY root is resident: partial root tiles popping in one by
@@ -292,13 +325,17 @@ class NXTObject extends THREE.LOD {
     // order drains far/fine detail first and never uproots what the candidate refines.
     _schedule(res) {
         const o = this.options, m = this.mesh, t = this._traversal;
+        this._abortUnneeded(res);
         if (this._pending >= o.maxPending || res.candidates.length === 0) return;
+        const budget = this._rate > 0 ? this._rate * o.inflightTime * 1000 : Infinity;
         const nodeErr = (id) => res.visited[id] ? res.errors[id] : t.nodeError(m, id);
         let victims = null;   // resident nodes, lowest error first (built lazily)
         let evictedSelected = false;
+        const rootsOnly = !this.initialLoad().ready;
         for (const c of res.candidates) {
             if (this._pending >= o.maxPending) break;
-            if (this.status[c.id] !== 0) continue;
+            if (this.status[c.id] !== 0 || (rootsOnly && c.id >= m.nroots)) continue;
+            if (!rootsOnly && this._downloading > 0 && this._inflightBytes + m.payloadSize[c.id] + m.texSize[c.id] > budget) break;
             while (this.cacheBytes + m.nsize[c.id] > o.cacheSize) {
                 if (!victims) {
                     victims = [];
@@ -319,6 +356,33 @@ class NXTObject extends THREE.LOD {
             this._request(c.id);
         }
         this._afterEvict(res, evictedSelected);
+    }
+
+    _trackView(modelView, projection) {
+        const k = this._viewKey, a = modelView.elements, b = projection.elements;
+        let changed = false;
+        for (let i = 0; i < 16; i++) {
+            if (k[i] !== a[i]) { changed = true; k[i] = a[i]; }
+            if (k[16 + i] !== b[i]) { changed = true; k[16 + i] = b[i]; }
+        }
+        if (changed) this._viewChangedAt = performance.now();
+    }
+
+    // Once the view has been still for abortDelay ms, downloads of nodes it no longer needs (requested
+    // while the camera was moving) are aborted so their bandwidth goes to the nodes it does need. Nodes
+    // already downloaded (decoding) are kept.
+    _abortUnneeded(res) {
+        if (performance.now() - this._viewChangedAt < this.options.abortDelay) return;
+        for (const [id, req] of this._inflight) {
+            if (!req.downloading || !req.ctrl || res.need[id]) continue;
+            req.dead = true;
+            req.ctrl.abort();
+            this._downloaded(req, true);
+            this._inflight.delete(id);
+            this._pending--;
+            this.status[id] = 0;
+            if (this.options.debug) this._dbgEvent('abort', id, res.errors[id]);
+        }
     }
 
     // A node evicted from the cut leaves a hole until the next traversal; re-apply the cut so its parent
@@ -349,11 +413,14 @@ class NXTObject extends THREE.LOD {
         for (const [id, n] of this.nodes) {
             if (n.alpha <= 0) { n.mesh.visible = false; continue; }
             const mat = n.material, fade = n.alpha < 1;
+            // NXT levels hold identical triangles: each level is pulled one step closer than the one
+            // above it, so where several resident levels overlap the finest one shows.
+            const d = m.ndepth[id] + (fade ? 1 : 0);
             mat.transparent = fade;
             mat.opacity = n.alpha;
-            mat.polygonOffset = fade;
-            mat.polygonOffsetFactor = fade ? -1 : 0;
-            mat.polygonOffsetUnits = fade ? -4 : 0;
+            mat.polygonOffset = d > 0;
+            mat.polygonOffsetFactor = -d;
+            mat.polygonOffsetUnits = -4 * d;
             const g = n.geometry;
             g.clearGroups();
             let offset = 0, end = 0, drawn = 0;
@@ -391,6 +458,8 @@ class NXTObject extends THREE.LOD {
         for (const [, n] of this.nodes) {
             const old = n.material;
             n.material = mat.clone();
+            n.material.onBeforeCompile = mat.onBeforeCompile;
+            n.material.customProgramCacheKey = mat.customProgramCacheKey;
             if (n.texture) { n.material.map = n.texture; n.material.needsUpdate = true; }
             n.mesh.material = [n.material];
             old.dispose();
@@ -424,9 +493,8 @@ class NXTObject extends THREE.LOD {
             const bo = id * 6, bx = m.nboxes;
             rows.push({
                 id, x: s[o], y: s[o + 1], z: s[o + 2], r: s[o + 4],
-                // the v2 bounding volume (AABB); derived from the tight sphere for legacy files
-                bmin: bx ? [bx[bo], bx[bo + 1], bx[bo + 2]] : [s[o] - s[o + 4], s[o + 1] - s[o + 4], s[o + 2] - s[o + 4]],
-                bmax: bx ? [bx[bo + 3], bx[bo + 4], bx[bo + 5]] : [s[o] + s[o + 4], s[o + 1] + s[o + 4], s[o + 2] + s[o + 4]],
+                bmin: [bx[bo], bx[bo + 1], bx[bo + 2]],
+                bmax: [bx[bo + 3], bx[bo + 4], bx[bo + 5]],
                 status: this.status[id],
                 err: t.nodeError(m, id),
                 vis: t.nodeVisible(m, id),
@@ -447,8 +515,8 @@ class NXTObject extends THREE.LOD {
     dispose() {
         this._disposed = true;
         if (this._headAbort) this._headAbort.abort();
-        for (const [id, ctrl] of this._aborts) { if (ctrl) ctrl.abort(); this.status[id] = 3; }
-        this._aborts.clear();
+        for (const [id, req] of this._inflight) { req.dead = true; if (req.ctrl) req.ctrl.abort(); this.status[id] = 3; }
+        this._inflight.clear();
         for (const id of Array.from(this.nodes.keys())) this._evict(id);
         if (this._material && !this.options.material) this._material.dispose();
         if (this._pool) {

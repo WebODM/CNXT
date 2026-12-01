@@ -74,21 +74,11 @@ class Traversal {
         this.currentResolution = (2 * side / dist) / Math.max(1, viewportWidth);
         if (!isFinite(this.currentResolution) || this.currentResolution <= 0) this.currentResolution = 1e-6;
     }
-    distance(x, y, z, r) {
-        const p = this.planes;
-        let min = 1e20;
-        for (let i = 0; i < 24; i += 4) { const d = p[i] * x + p[i + 1] * y + p[i + 2] * z + p[i + 3] + r; if (d < min) min = d; }
-        return min;
-    }
     // Signed frustum clearance of node id's AABB: for each plane, evaluate the box corner farthest
     // along the plane normal (the "positive vertex" test); negative means the box is fully outside
-    // that plane, i.e. the node is not visible. Falls back to the sphere when the file has no boxes.
+    // that plane, i.e. the node is not visible.
     boxClearance(mesh, id) {
         const bx = mesh.nboxes;
-        if (!bx) {
-            const s = mesh.nspheres, o = id * 5;
-            return this.distance(s[o], s[o + 1], s[o + 2], s[o + 4]);
-        }
         const o = id * 6, p = this.planes;
         let min = 1e20;
         for (let i = 0; i < 24; i += 4) {
@@ -103,11 +93,6 @@ class Traversal {
     boxDistance(mesh, id) {
         const bx = mesh.nboxes;
         const b = this.viewpoint;
-        if (!bx) {
-            const s = mesh.nspheres, o = id * 5;
-            const d0 = b[0] - s[o], d1 = b[1] - s[o + 1], d2 = b[2] - s[o + 2];
-            return Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2) - s[o + 3];
-        }
         const o = id * 6;
         const dx = Math.max(bx[o] - b[0], 0, b[0] - bx[o + 3]);
         const dy = Math.max(bx[o + 1] - b[1], 0, b[1] - bx[o + 4]);
@@ -115,7 +100,7 @@ class Traversal {
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
     nodeError(mesh, n) {
-        // distance to the node's bounding volume (AABB when present, sphere for legacy files)
+        // distance to the node's bounding box
         let dist = this.boxDistance(mesh, n);
         if (dist < 0.1) dist = 0.1;
         let error = mesh.nerrors[n] / (this.currentResolution * dist);   // in pixels (half projected size)
@@ -135,13 +120,16 @@ class Traversal {
         return error;
     }
     // Computes the cut. status[id]: 0 = absent, 1 = loading, 2 = ready, 3 = failed.
-    // Returns { selected, visited, errors, candidates } where candidates are absent nodes worth requesting
-    // (highest error first). Children of nodes that are still loading are not candidates: they could not
-    // be drawn before their parent arrives, so requesting them early only wastes bandwidth/cache.
+    // Every level holds the same, identically quantized triangles (only the texture changes), so the
+    // wanted cut is computed ignoring residency and every resident wanted node is drawn, finer levels in
+    // front (see _applyCut): a node never waits for its ancestors. need[id] marks the nodes worth having:
+    // roots and the terminal nodes of the wanted cut (no wanted child). Candidates are the absent ones,
+    // closest to the viewpoint first, so the detail the view ends up with streams in directly instead of
+    // every coarser level first.
     traverse(mesh, status, currentError) {
         this.lastTargetError = currentError;
         const n = mesh.nodesCount;
-        const visited = new Uint8Array(n), blocked = new Uint8Array(n), selected = new Uint8Array(n), waiting = new Uint8Array(n);
+        const visited = new Uint8Array(n), blocked = new Uint8Array(n), selected = new Uint8Array(n), wanted = new Uint8Array(n), need = new Uint8Array(n);
         const errors = new Float32Array(n);
         const queue = new PriorityQueue(n);
         const candidates = [];
@@ -151,28 +139,33 @@ class Traversal {
         while (queue.size && nblocked < this.maxBlocked) {
             const error = queue.error[0];
             const id = queue.pop();
-            if (status[id] === 0 && !waiting[id]) candidates.push({ id, error });
-            let block = blocked[id] === 1;
-            let notReady = false;
-            if (!block) {
-                if (id >= mesh.nroots && error < currentError) block = true;
-                else if (drawSize > this.drawBudget) block = true;
-                else if (status[id] !== 2) { block = true; notReady = true; }
-                else {
-                    if (this.nodeVisible(mesh, id)) drawSize += mesh.nvertices[id] * 0.8;
-                }
-            }
+            const block = blocked[id] === 1 || (id >= mesh.nroots && error < currentError) || drawSize > this.drawBudget;
             if (block) nblocked++;
-            else selected[id] = 1;
+            else {
+                wanted[id] = 1;
+                if (this.nodeVisible(mesh, id)) drawSize += mesh.nvertices[id] * 0.8;
+                if (status[id] === 2) selected[id] = 1;
+            }
             for (let p = mesh.nfirstpatch[id]; p < mesh.nfirstpatch[id + 1]; p++) {
                 const child = mesh.patches[p * 3];
                 if (child === mesh.sink) break;
                 if (block) blocked[child] = 1;
-                if (notReady || waiting[id]) waiting[child] = 1;
                 if (!visited[child]) insert(child);
             }
         }
-        candidates.sort((a, b) => b.error - a.error);
-        return { selected, visited, errors, candidates };
+        for (let id = 0; id < n; id++) {
+            if (!wanted[id]) continue;
+            let terminal = true;
+            for (let p = mesh.nfirstpatch[id]; p < mesh.nfirstpatch[id + 1]; p++) {
+                const child = mesh.patches[p * 3];
+                if (child === mesh.sink) break;
+                if (wanted[child]) { terminal = false; break; }
+            }
+            if (!terminal && id >= mesh.nroots) continue;
+            need[id] = 1;
+            if (status[id] === 0) candidates.push({ id, error: errors[id], dist: Math.max(0, this.boxDistance(mesh, id)) });
+        }
+        candidates.sort((a, b) => (a.dist - b.dist) || (b.error - a.error));
+        return { selected, visited, errors, need, candidates };
     }
 }

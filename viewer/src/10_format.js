@@ -5,14 +5,13 @@ function parseAttribute(view, off) {
     return number ? { type, number, size: ATTR_SIZE[type] * number } : null;
 }
 
-// Parses header (+ metadata for NXT). Returns null if the buffer is too short for the header.
+// Parses header + metadata. Returns null if the buffer is too short for them.
 function parseHeader(buffer) {
     if (buffer.byteLength < 88) return null;
     const view = new DataView(buffer);
     const magic = view.getUint32(0, true);
-    if (magic !== MAGIC_NXT && magic !== MAGIC_NXS) throw new Error('not an NXT/NXS file (bad magic 0x' + magic.toString(16) + ')');
+    if (magic !== MAGIC_NXT) throw new Error('not an NXT file (bad magic 0x' + magic.toString(16) + ')');
     const h = {
-        legacy: magic === MAGIC_NXS,
         version: view.getUint32(4, true),
         nvert: Number(view.getBigUint64(8, true)),
         nface: Number(view.getBigUint64(16, true)),
@@ -23,8 +22,8 @@ function parseHeader(buffer) {
         texturesCount: view.getUint32(68, true),
         sphere: [view.getFloat32(72, true), view.getFloat32(76, true), view.getFloat32(80, true), view.getFloat32(84, true)],
         metadata: null,
-        indexOffset: 88,
     };
+    if (h.version < 2) throw new Error('unsupported NXT version ' + h.version + ' (rebuild the file with a current cnxt)');
     const vnames = ['position', 'normal', 'color', 'uv'];
     for (let i = 0; i < 4; i++) h.vertex[vnames[i]] = parseAttribute(view, 24 + i * 2);
     h.face.index = parseAttribute(view, 40);
@@ -34,20 +33,17 @@ function parseHeader(buffer) {
     h.compressed = !!(h.flags & (FLAG_MECO | FLAG_CORTO));
     if (h.flags & FLAG_MECO) throw new Error('MECO-compressed files are not supported');
     if (h.flags & FLAG_DEEPZOOM) throw new Error('deepzoom layouts are not supported');
-    if (!h.legacy && (h.flags & ~(FLAG_MECO | FLAG_CORTO | FLAG_DEEPZOOM))) throw new Error('unsupported format flags 0x' + h.flags.toString(16));
-    if (!h.legacy) {
-        if (buffer.byteLength < 92) return null;
-        const mlen = view.getUint32(88, true);
-        const padded = (mlen + 3) & ~3;
-        if (buffer.byteLength < 92 + padded) return null;
-        if (mlen > 0) {
-            const text = new TextDecoder('utf-8').decode(new Uint8Array(buffer, 92, mlen));
-            try { h.metadata = JSON.parse(text); } catch (e) { throw new Error('invalid metadata JSON in header: ' + e.message); }
-        }
-        h.indexOffset = 92 + padded;
+    if (h.flags & ~(FLAG_MECO | FLAG_CORTO | FLAG_DEEPZOOM)) throw new Error('unsupported format flags 0x' + h.flags.toString(16));
+    if (buffer.byteLength < 92) return null;
+    const mlen = view.getUint32(88, true);
+    const padded = (mlen + 3) & ~3;
+    if (buffer.byteLength < 92 + padded) return null;
+    if (mlen > 0) {
+        const text = new TextDecoder('utf-8').decode(new Uint8Array(buffer, 92, mlen));
+        try { h.metadata = JSON.parse(text); } catch (e) { throw new Error('invalid metadata JSON in header: ' + e.message); }
     }
-    h.hasBoxes = !h.legacy && h.version >= 2;
-    h.indexSize = h.nodesCount * 44 + h.patchesCount * 12 + h.texturesCount * 68 + (h.hasBoxes ? h.nodesCount * 24 : 0);
+    h.indexOffset = 92 + padded;
+    h.indexSize = h.nodesCount * 44 + h.patchesCount * 12 + h.texturesCount * 68 + h.nodesCount * 24;
     h.indexEnd = h.indexOffset + h.indexSize;
     return h;
 }
@@ -78,19 +74,23 @@ function parseIndex(h, buffer, off) {
     m.nfirstpatch[n] = h.patchesCount;
     for (let i = 0; i < h.patchesCount * 3; i++, p += 4) m.patches[i] = view.getUint32(p, true);
     for (let i = 0; i < h.texturesCount; i++, p += 68) m.textures[i] = view.getUint32(p, true) * PADDING;
-    // v2: per-node model-space AABBs (min xyz, max xyz), the Cesium-style bounding volumes
-    m.nboxes = null;
-    if (h.hasBoxes) {
-        m.nboxes = new Float32Array(n * 6);
-        for (let i = 0; i < n * 6; i++, p += 4) m.nboxes[i] = view.getFloat32(p, true);
-    }
+    // per-node model-space AABBs (min xyz, max xyz), the Cesium-style bounding volumes
+    m.nboxes = new Float32Array(n * 6);
+    for (let i = 0; i < n * 6; i++, p += 4) m.nboxes[i] = view.getFloat32(p, true);
     // roots: nodes never referenced as a child
     m.nroots = n;
     for (let j = 0; j < n && j < m.nroots; j++)
         for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++)
             if (m.patches[i * 3] < m.nroots) m.nroots = m.patches[i * 3];
     if (m.nroots < 1 || m.nroots >= n) m.nroots = Math.max(1, Math.min(n - 1, m.nroots));
-    // per-node byte ranges: [payload | texture] contiguous when interleaved (NXT); legacy has textures elsewhere
+    // depth: longest path from a root (ids are topologically ordered: children follow their parents)
+    m.ndepth = new Uint8Array(n);
+    for (let j = 0; j < n; j++)
+        for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++) {
+            const c = m.patches[i * 3];
+            if (c !== n - 1 && c > j && m.ndepth[c] < m.ndepth[j] + 1) m.ndepth[c] = m.ndepth[j] + 1;
+        }
+    // per-node byte ranges: [payload | texture], contiguous when the texture follows the payload
     m.ntex = new Int32Array(n).fill(-1);
     m.payloadSize = new Float64Array(n);
     m.texSize = new Float64Array(n);
