@@ -14,6 +14,8 @@ const uint8_t kZigzag[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4
 
 namespace {
 
+constexpr double PI = 3.14159265358979323846;
+
 const uint8_t kDcLumBits[17] = {0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
 const uint8_t kDcChromaBits[17] = {0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0};
 const uint8_t kDcVal[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
@@ -177,7 +179,7 @@ struct Idct4 {
     float m[4][4];
     Idct4() {
         for (int i = 0; i < 4; i++)
-            for (int u = 0; u < 4; u++) m[i][u] = (float)((u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * i + 1) * u * M_PI / 8));
+            for (int u = 0; u < 4; u++) m[i][u] = (float)((u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * i + 1) * u * PI / 8));
     }
 };
 const Idct4 kIdct4;
@@ -188,7 +190,7 @@ struct Dct8 {
     alignas(32) float ct[8][8];
     Dct8() {
         for (int u = 0; u < 8; u++)
-            for (int x = 0; x < 8; x++) { c[u][x] = (float)((u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * x + 1) * u * M_PI / 16)); ct[x][u] = c[u][x]; }
+            for (int x = 0; x < 8; x++) { c[u][x] = (float)((u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * x + 1) * u * PI / 16)); ct[x][u] = c[u][x]; }
     }
 };
 const Dct8 kDct;
