@@ -532,7 +532,7 @@ class NXTObject extends THREE.LOD {
             mat.transparent = fade;
             mat.opacity = n.alpha;
             mat.polygonOffset = d > 0;
-            mat.polygonOffsetFactor = -d;
+            mat.polygonOffsetFactor = 0;
             mat.polygonOffsetUnits = -4 * d;
             const g = n.geometry;
             g.clearGroups();
