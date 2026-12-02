@@ -9,18 +9,17 @@ const DEFAULTS = {
     cacheSize: 1024 * (1 << 20),   // GPU bytes of resident nodes (JPEG textures decode to RGBA8: ~85 MB per 4096² node)
     drawBudget: 5 * (1 << 20),
     maxPending: 4,
-    inflightTime: 0.5,     // s: bytes downloading at once are capped to this much of the measured bandwidth
-    abortDelay: 200,       // ms the view must stay still before downloads it no longer needs are aborted
+    inflightTime: 0.5,
+    abortDelay: 200,
     maxRetries: 3,
     maxBlocked: 30,
     workers: 2,
     workerUrl: null,
     colorSpace: 'srgb',    // 'srgb' | 'linear'
     indexBytes: 65536,     // speculative size of the first request (header + metadata + index)
-    anisotropy: 0,         // texture anisotropic filtering; 0 = the renderer's maximum (keeps oblique surfaces sharp)
-    stripUploads: false,   // decode textures in the workers and copy them to the GPU a few rows per frame (WebGL2;
-                           // avoids main-thread stalls on standalone VR headsets); can be toggled at runtime
-    uploadBudget: 2 * (1 << 20),   // texture bytes copied to the GPU per frame when stripUploads is on
+    anisotropy: 0,
+    stripUploads: false,
+    uploadBudget: 2 * (1 << 20),
     fadeTime: 1000,        // ms: refining nodes fade in over their parent, coarsening nodes fade out over it
     onLoad: null, onError: null, onUpdate: null,
 };
@@ -44,11 +43,11 @@ class NXTObject extends THREE.LOD {
         this.cacheBytes = 0;
         this.currentError = this.options.targetError;
         this._pending = 0;
-        this._inflight = new Map();       // id -> { ctrl, bytes, t0, conc, downloading, dead }
+        this._inflight = new Map();
         this._inflightBytes = 0;
         this._downloading = 0;
-        this._rate = 0;                   // measured bandwidth, bytes/ms (0 = unknown)
-        this._uploads = [];               // textures being copied to the GPU a few rows per frame
+        this._rate = 0;
+        this._uploads = [];
         this._viewKey = new Float64Array(32);
         this._viewChangedAt = 0;
         this._lastFrameTime = 0;
@@ -158,9 +157,6 @@ class NXTObject extends THREE.LOD {
         return p;
     }
 
-    // A download finished: release its bytes and fold its rate into the bandwidth estimate. The body
-    // transfer is timed from the first response byte (latency excluded), and the link is shared by every
-    // download in flight, so the body rate times the downloads in flight approximates the link rate.
     _downloaded(req, failed) {
         req.downloading = false;
         this._inflightBytes -= req.bytes;
@@ -212,12 +208,6 @@ class NXTObject extends THREE.LOD {
             .then(res => this._uploadTexture(id, new Uint8Array(res.pixels), res.width, res.height), () => whole());
     }
 
-    // Copying a decoded texture to the GPU in one texImage2D stalls the main thread for as long as the
-    // copy takes (~100 ms for 4096x4096 on a desktop GPU, longer on standalone VR headsets). With
-    // stripUploads the texture is allocated empty and filled uploadBudget bytes per frame (see _uploadStep;
-    // textures still queued when stripUploads is turned off are finished in one go); the node only
-    // becomes ready, and fades in, once its texture is complete. The GL texture is handed to three.js
-    // through its texture properties: with texture.version 0, three.js binds it and never re-uploads.
     _uploadTexture(id, pixels, width, height) {
         return new Promise((resolve, reject) => {
             const tex = new THREE.Texture();
@@ -302,7 +292,6 @@ class NXTObject extends THREE.LOD {
         mesh.matrixAutoUpdate = false;
         const self = this;
         mesh.raycast = function (raycaster, intersects) { if (this.visible) THREE.Mesh.prototype.raycast.call(this, raycaster, intersects); };
-        // Anisotropy is read when the texture is uploaded, at its first draw: set it just before.
         let anisoSet = !texture;
         mesh.onBeforeRender = function (renderer) {
             if (!self._renderer) self._renderer = renderer;
@@ -450,9 +439,6 @@ class NXTObject extends THREE.LOD {
         if (changed) this._viewChangedAt = performance.now();
     }
 
-    // Once the view has been still for abortDelay ms, downloads of nodes it no longer needs (requested
-    // while the camera was moving) are aborted so their bandwidth goes to the nodes it does need. Nodes
-    // already downloaded (decoding) are kept.
     _abortUnneeded(res) {
         if (performance.now() - this._viewChangedAt < this.options.abortDelay) return;
         for (const [id, req] of this._inflight) {
@@ -495,8 +481,6 @@ class NXTObject extends THREE.LOD {
         for (const [id, n] of this.nodes) {
             if (n.alpha <= 0) { n.mesh.visible = false; continue; }
             const mat = n.material, fade = n.alpha < 1;
-            // NXT levels hold identical triangles: each level is pulled one step closer than the one
-            // above it, so where several resident levels overlap the finest one shows.
             const d = m.ndepth[id] + (fade ? 1 : 0);
             mat.transparent = fade;
             mat.opacity = n.alpha;

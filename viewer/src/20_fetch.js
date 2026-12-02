@@ -2,7 +2,6 @@
 
 function fetchRange(url, start, end, signal, timing) {
     // end exclusive; returns ArrayBuffer of exactly [start, end). `url` may also be a Blob/File (local files).
-    // timing (optional) receives `first`: the time the response headers arrived (HTTP only).
     if (typeof Blob !== 'undefined' && url instanceof Blob) {
         const slice = url.slice(start, Math.min(end, url.size));
         return slice.arrayBuffer ? slice.arrayBuffer() : new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsArrayBuffer(slice); });

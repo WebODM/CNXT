@@ -83,7 +83,6 @@ function parseIndex(h, buffer, off) {
         for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++)
             if (m.patches[i * 3] < m.nroots) m.nroots = m.patches[i * 3];
     if (m.nroots < 1 || m.nroots >= n) m.nroots = Math.max(1, Math.min(n - 1, m.nroots));
-    // depth: longest path from a root (ids are topologically ordered: children follow their parents)
     m.ndepth = new Uint8Array(n);
     for (let j = 0; j < n; j++)
         for (let i = m.nfirstpatch[j]; i < m.nfirstpatch[j + 1]; i++) {
