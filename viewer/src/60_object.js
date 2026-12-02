@@ -20,11 +20,30 @@ const DEFAULTS = {
     anisotropy: 0,
     stripUploads: false,
     uploadBudget: 2 * (1 << 20),
+    cropVertices: null,
     fadeTime: 1000,        // ms: refining nodes fade in over their parent, coarsening nodes fade out over it
     onLoad: null, onError: null, onUpdate: null,
 };
 
 let _sharedPool = null, _sharedPoolUsers = 0;
+const _cropInv = new THREE.Matrix4(), _cropVec = new THREE.Vector3();
+
+function addCropShader(shader, count, uniform) {
+    const n = count + 1;
+    shader.uniforms.nxtCropVertices = uniform;
+    shader.vertexShader = 'varying vec2 vNxtCrop;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvNxtCrop = transformed.xy;');
+    shader.fragmentShader = 'varying vec2 vNxtCrop;\n' +
+        'uniform vec2 nxtCropVertices[' + n + '];\n' +
+        'bool nxtInCrop(vec2 p) {\n' +
+        '\tbool c = false;\n' +
+        '\tfor (int i = 1; i < ' + n + '; i++) {\n' +
+        '\t\tvec2 a = nxtCropVertices[i - 1], b = nxtCropVertices[i];\n' +
+        '\t\tif ((b.y > p.y) != (a.y > p.y) && p.x < (a.x - b.x) * (p.y - b.y) / (a.y - b.y) + b.x) c = !c;\n' +
+        '\t}\n' +
+        '\treturn c;\n' +
+        '}\n' +
+        shader.fragmentShader.replace('void main() {', 'void main() {\n\tif (!nxtInCrop(vNxtCrop)) discard;');
+}
 
 class NXTObject extends THREE.LOD {
     constructor(url, options) {
@@ -61,6 +80,9 @@ class NXTObject extends THREE.LOD {
         this._pool = null;
         this._debugCamera = null;                     // when set, the traversal sees this camera instead of the render camera
         this.debugInfo = { events: [], lastStop: null, candidates: [], cut: null, stamp: 0 };
+        this._crop = null;
+        this._cropUniform = { value: new Float32Array(0) };
+        this.cropVertices = this.options.cropVertices;
         this.ready = this._load();
         this.ready.catch(() => {});
     }
@@ -279,12 +301,36 @@ class NXTObject extends THREE.LOD {
         return this._material;
     }
 
-    _createNode(id, geometry, texture) {
-        const base = this._baseMaterial();
+    _nodeMaterial(base, texture) {
         const mat = base.clone();
-        mat.onBeforeCompile = base.onBeforeCompile;
-        mat.customProgramCacheKey = base.customProgramCacheKey;
+        const self = this;
+        mat.onBeforeCompile = function (shader, renderer) {
+            base.onBeforeCompile.call(this, shader, renderer);
+            if (self._crop) addCropShader(shader, self._crop.length, self._cropUniform);
+        };
+        mat.customProgramCacheKey = function () {
+            return base.customProgramCacheKey() + '|nxtcrop' + (self._crop ? self._crop.length : 0);
+        };
         if (texture) { mat.map = texture; mat.needsUpdate = true; }
+        return mat;
+    }
+
+    _updateCrop() {
+        const c = this._crop;
+        if (!c) return;
+        const v = this._cropUniform.value;
+        _cropInv.copy(this.matrixWorld).invert();
+        for (let i = 0; i < c.length; i++) {
+            _cropVec.set(c[i].x, c[i].y, 0).applyMatrix4(_cropInv);
+            v[(i + 1) * 2] = _cropVec.x;
+            v[(i + 1) * 2 + 1] = _cropVec.y;
+        }
+        v[0] = v[c.length * 2];
+        v[1] = v[c.length * 2 + 1];
+    }
+
+    _createNode(id, geometry, texture) {
+        const mat = this._nodeMaterial(this._baseMaterial(), texture);
         const mesh = new THREE.Mesh(geometry, [mat]);
         mesh.name = 'nxt-node-' + id;
         mesh.frustumCulled = true;   // geometry.boundingSphere holds the node's tight sphere
@@ -353,6 +399,7 @@ class NXTObject extends THREE.LOD {
 
     update(camera) {
         if (!this.mesh || this._disposed) return;
+        this._updateCrop();
         const newFrame = this._adaptError();
         if (!this._traversal) { this._traversal = new Traversal(); this._traversal.maxBlocked = this.options.maxBlocked; this._traversal.drawBudget = this.options.drawBudget; }
         const t = this._traversal;
@@ -523,15 +570,21 @@ class NXTObject extends THREE.LOD {
         this._material = mat;
         for (const [, n] of this.nodes) {
             const old = n.material;
-            n.material = mat.clone();
-            n.material.onBeforeCompile = mat.onBeforeCompile;
-            n.material.customProgramCacheKey = mat.customProgramCacheKey;
-            if (n.texture) { n.material.map = n.texture; n.material.needsUpdate = true; }
+            n.material = this._nodeMaterial(mat, n.texture);
             n.mesh.material = [n.material];
             old.dispose();
         }
     }
     setRenderer(renderer) { this._renderer = renderer; }
+    get cropVertices() { return this._crop; }
+    set cropVertices(vertices) {
+        const crop = vertices && vertices.length >= 3 ? vertices.map(p => ({ x: p.x, y: p.y })) : null;
+        const changed = (crop ? crop.length : 0) !== (this._crop ? this._crop.length : 0);
+        this._crop = crop;
+        if (!changed) return;
+        this._cropUniform.value = new Float32Array(crop ? (crop.length + 1) * 2 : 0);
+        for (const [, n] of this.nodes) n.material.needsUpdate = true;
+    }
 
     // ------------------------------------------------------------ debug introspection
 
